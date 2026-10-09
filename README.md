@@ -1,0 +1,329 @@
+# ConcurrencyLimits
+
+A command-line test bench for trying out rate-limiting strategies against a fake API with a hard connection limit.
+
+Each run sends a batch of requests to `FakeApiService` and prints what happened: how many succeeded, timed out, or were rejected, and how close the run came to the connection limit. The interesting parts are pluggable, so you can write a new strategy and compare it against the others from the command line:
+
+- **Rate limiter** (`IRateLimiter`): decides whether, and when, each request may start.
+- **Dispatcher** (`IDispatcher`): decides the pace at which requests are handed to the rate limiter, as the calling code does in production.
+
+Two built-in "theoretical zero point" implementations do no limiting at all, so there is something to compare against.
+
+## Requirements
+
+- [.NET 10 SDK](https://dotnet.microsoft.com/download)
+
+## Building and running
+
+From the repository root:
+
+```bash
+dotnet build
+dotnet run --project ConcurrencyLimits -- [options]
+```
+
+`dotnet build` uses the solution file (`ConcurrencyLimits.slnx`). `dotnet run` can't run a solution, so it needs `--project ConcurrencyLimits`. Everything after `--` is passed to the program instead of to `dotnet`.
+
+For a quick first run that won't overload anything:
+
+```bash
+dotnet run --project ConcurrencyLimits -- --count 30
+```
+
+Or from inside the `ConcurrencyLimits/` folder you can drop `--project`:
+
+```bash
+cd ConcurrencyLimits
+dotnet run -- --count 30
+```
+
+## Options
+
+| Option | Default | What it does |
+|---|---|---|
+| `--limiter <name>` | `yeeter` | Which `IRateLimiter` to use. See [Built-in implementations](#built-in-implementations). |
+| `--dispatcher <name>` | `dumptruck` | Which `IDispatcher` to use. |
+| `--count <n>` | `1000` | Requests to send **per method**. The fake API has two methods, so a run sends `2n` requests in total. |
+| `--max-connections <n>` | `100` | How many calls the fake API can handle at once. Any call beyond that throws `InvalidOperationException: Ran out of connections!` |
+| `--timeout-ms <n>` | `10000` | How long a call waits for a response before giving up. A timed-out call returns `ApiResult.Timeout` and frees its connection. |
+| `--log-file <path>` | `logs/run-<timestamp>.log` | Where to write the per-request log. Relative paths are relative to the directory you run from. |
+| `-h`, `--help` | | Print the options and the available limiter and dispatcher names. |
+
+These apply only with `--dispatcher batch`. Passing them with any other dispatcher is an error:
+
+| Option | Default | What it does |
+|---|---|---|
+| `--batch-size <n>` | `100` | Requests per batch. |
+| `--batch-delay-ms <n>` | `1000` | Delay between batches, in milliseconds. `0` is allowed. |
+| `--batch-wait` | off | Wait for every call in a batch to finish before the delay. Without it, a new batch starts after the delay even if earlier calls are still running. |
+
+### Examples
+
+```bash
+# Baseline: everything at once, no limiting. Most requests fail.
+dotnet run --project ConcurrencyLimits --
+
+# Batches of 100, one second apart, not waiting for each batch to finish.
+dotnet run --project ConcurrencyLimits -- --dispatcher batch
+
+# Batches of 50 that each finish before the next starts. Nothing fails, but it's slow.
+dotnet run --project ConcurrencyLimits -- --dispatcher batch --count 100 --batch-size 50 --batch-delay-ms 500 --batch-wait
+
+# A tighter API: 20 connections and a 2 second timeout.
+dotnet run --project ConcurrencyLimits -- --max-connections 20 --timeout-ms 2000 --count 100
+```
+
+## Reading the output
+
+The console shows a summary:
+
+```
+Limiter: TaskYeeter, dispatcher: Dumptruck
+Requests: 1000 x 2 methods, max connections: 100, timeout: 10000ms
+Request log: /path/to/logs/run-20261008-142000.log
+All requests submitted after 0.05s, waiting for them to finish...
+Finished in 10.04s
+Peak concurrent calls: 100 / 100
+Temperatures: Cool=2000, Warm=0, Hot=0
+Method1: Ok=50, Timeout=8, Over400=0, threw=942
+    942 x InvalidOperationException: Ran out of connections!
+Method2: Ok=49, Timeout=8, Over400=0, threw=943
+    943 x InvalidOperationException: Ran out of connections!
+```
+
+- **All requests submitted after**: how long the dispatcher took to hand everything to the rate limiter.
+- **Finished in**: total time until every request has completed.
+- **Peak concurrent calls**: the most calls the fake API had running at once. Reaching the maximum means requests were probably being rejected.
+- **Temperatures**: how many times the rate limiter answered Cool, Warm or Hot. A retry counts as another answer, so this total can be larger than the number of requests.
+- **Ok / Timeout / Over400**: the `ApiResult` of each request that reached the API. Each request is counted once, by its last attempt.
+- **threw**: requests whose task failed with an exception, grouped by exception type and message underneath. "Ran out of connections" means the API's limit was exceeded. A rate limiter that rejects requests itself shows up here too, as its own exception type.
+- **NEVER SUBMITTED**: only shown if a dispatcher returned without submitting every request, which is a bug in the dispatcher.
+
+The log file has one line for every request sent and every response received, plus batch start and finish lines from the batch dispatcher. Use it to see exactly what happened when. Log files go in `logs/`, which git ignores.
+
+## How the fake API behaves
+
+`FakeApiService` (in `FakeTask.cs`) stands in for the real API:
+
+- **Connection limit.** If all `--max-connections` connections are busy, a call throws immediately instead of waiting. The rate limiter's job is to keep this from happening.
+- **Response times.** Each call takes a random time from 10 ms to 30 s, drawn so that short calls are far more common than long ones: half take under about 0.5 s, but there is a long tail.
+- **Timeouts.** With the default 10 s timeout, about 14% of calls time out. With 20 s, about 5% do.
+- **Errors.** About 0.4% of calls return `ApiResult.Over400`. Whether a call fails depends on its request ID, not on load.
+
+As a rough guide, with the defaults the API can sustain about 35–40 requests per second: 100 connections ÷ about 2.6 s average call time (the timeout cuts off the long tail). Anything that starts requests faster than that for long will run out of connections.
+
+## How a run fits together
+
+```
+Program.cs ──builds──▶ list of submissions (nothing started yet)
+     │
+     ▼
+IDispatcher.DispatchAsync      decides when each submission is invoked
+     │  invokes a submission
+     ▼
+IRateLimiter.ApplyRateLimit    decides whether/when the API call actually starts
+     │  invokes the task factory
+     ▼
+FakeApiService.Method1/Method2
+```
+
+A **submission** is a `Func<Submission>`. Invoking it passes one request to the rate limiter and returns a `Submission`, which contains the request's `Task` and the `SystemTemperature` the limiter reported. Nothing reaches the rate limiter until the dispatcher invokes the submission.
+
+## Built-in implementations
+
+| Name | Kind | What it does |
+|---|---|---|
+| `yeeter` | rate limiter (`TaskYeeter`) | Starts every request immediately and always reports Cool. A zero point: no limiting at all. |
+| `dumptruck` | dispatcher (`Dumptruck`) | Submits every request immediately, in one tight loop. A zero point: no pacing at all. |
+| `batch` | dispatcher (`BatchDispatcher`) | Submits fixed-size batches with a delay between them, like code that saves to the DB periodically. Ignores the temperature. |
+
+## Adding a rate limiter
+
+### The contract
+
+```csharp
+public interface IRateLimiter
+{
+    RateLimitingResult<TResult> ApplyRateLimit<TResult>(Func<Task<TResult>> taskFactory);
+}
+```
+
+You receive a **factory**, not a running task. Invoking `taskFactory()` is what starts the API call, so your limiter controls whether and when that happens. You return:
+
+- `Task`: the task the caller will wait on for the response.
+- `Temperature`: how loaded you think the system is. See [What the temperatures mean](#what-the-temperatures-mean).
+
+Rules to follow:
+
+- **Return quickly; never block.** `ApplyRateLimit` is synchronous and dispatchers call it in a loop, so blocking (for example `Thread.Sleep` or `.Wait()`) stalls the whole run. To delay a request, return a `Task` that starts the call later, for example an `async` method that awaits something before calling `taskFactory()`.
+- **`ApplyRateLimit` is called one request at a time**, never concurrently. But the tasks you return complete on thread-pool threads, so any state that is changed when a call finishes (such as an in-flight counter) must be thread-safe: use `Interlocked`, `lock`, or `SemaphoreSlim`.
+- **To reject a request**, don't invoke the factory. Return a task that has already failed, using a dedicated exception type so it is counted separately from the API's own errors, and report `Hot`.
+
+### Example
+
+This limiter rejects new requests once `maxInFlight` are running, and reports Warm above 80% of that:
+
+```csharp
+namespace ConcurrencyLimits;
+
+public class RateLimitRejectedException() : Exception("Rejected by the rate limiter");
+
+public class Gatekeeper(int maxInFlight) : IRateLimiter
+{
+    private int _inFlight;
+
+    public RateLimitingResult<TResult> ApplyRateLimit<TResult>(Func<Task<TResult>> taskFactory)
+    {
+        if (Volatile.Read(ref _inFlight) >= maxInFlight)
+        {
+            // Hot: the factory is never invoked, so nothing reaches the API.
+            return new RateLimitingResult<TResult>
+            {
+                Task = Task.FromException<TResult>(new RateLimitRejectedException()),
+                Temperature = SystemTemperature.Hot,
+            };
+        }
+
+        var inFlight = Interlocked.Increment(ref _inFlight);
+        return new RateLimitingResult<TResult>
+        {
+            Task = RunThenRelease(taskFactory),
+            Temperature = inFlight >= maxInFlight * 0.8 ? SystemTemperature.Warm : SystemTemperature.Cool,
+        };
+    }
+
+    private async Task<TResult> RunThenRelease<TResult>(Func<Task<TResult>> taskFactory)
+    {
+        try
+        {
+            return await taskFactory();
+        }
+        finally
+        {
+            // Runs on a thread-pool thread when the call finishes, hence Interlocked.
+            Interlocked.Decrement(ref _inFlight);
+        }
+    }
+}
+```
+
+### Making it available on the command line
+
+1. Add your class in a new file in `ConcurrencyLimits/`, in the `ConcurrencyLimits` namespace.
+2. Register it in the `limiters` dictionary at the top of `Program.cs`. The key is the name used with `--limiter` (case-insensitive). The value is a function that receives the parsed `RunOptions` and creates your limiter:
+
+   ```csharp
+   var limiters = new Dictionary<string, Func<RunOptions, IRateLimiter>>(StringComparer.OrdinalIgnoreCase)
+   {
+       ["yeeter"] = _ => new TaskYeeter(),
+       ["gatekeeper"] = o => new Gatekeeper(o.MaxConnections),
+   };
+   ```
+
+3. Run it: `dotnet run --project ConcurrencyLimits -- --limiter gatekeeper`
+
+The new name also appears in `--help` automatically.
+
+Passing `o.MaxConnections` in, as above, means the limiter knows the API's exact limit. That's convenient for experiments, but the real API won't tell you its limit, so a limiter that has to work it out from failures is a more realistic test.
+
+## Adding a dispatcher
+
+### The contract
+
+```csharp
+public interface IDispatcher
+{
+    Task DispatchAsync(IReadOnlyList<Func<Submission>> submissions);
+}
+
+public readonly record struct Submission(Task Task, SystemTemperature Temperature);
+```
+
+Your dispatcher must invoke every submission. Rules to follow:
+
+- **One at a time, never concurrently.** This mirrors production, where the calling code shares an EF `DbContext` that breaks if used from more than one thread. Awaiting between submissions is fine; starting several submissions in parallel (for example with `Parallel.ForEach` or `Task.Run`) is not.
+- **Return once everything has been submitted.** You don't have to wait for the calls to finish; `Program.cs` waits for them afterwards.
+- **Retrying is allowed.** Invoking the same submission again sends that request through the rate limiter again. Only the last attempt counts in the results, so retrying a rejected request doesn't double-count it.
+- **To wait for submitted calls**, await their `Task`s. These tasks can fail, so if you only want to know that they've finished, use `await Task.WhenAll(tasks).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)`, as `BatchDispatcher` does. Failures are still counted in the summary.
+
+### Example
+
+This dispatcher pauses after a Warm answer, and waits and retries after a Hot one:
+
+```csharp
+namespace ConcurrencyLimits;
+
+public class Polite(TimeSpan pause) : IDispatcher
+{
+    public async Task DispatchAsync(IReadOnlyList<Func<Submission>> submissions)
+    {
+        foreach (var submit in submissions)
+        {
+            var submission = submit();
+            while (submission.Temperature == SystemTemperature.Hot)
+            {
+                await Task.Delay(pause);
+                submission = submit(); // Retry; this attempt replaces the rejected one in the results.
+            }
+
+            if (submission.Temperature == SystemTemperature.Warm)
+            {
+                await Task.Delay(pause);
+            }
+        }
+    }
+
+    // Shown in the run's header line, so include any settings worth seeing there.
+    public override string ToString() => $"Polite(pause={pause.TotalMilliseconds}ms)";
+}
+```
+
+### Making it available on the command line
+
+Register it in the `dispatchers` dictionary at the top of `Program.cs`, the same way as a limiter:
+
+```csharp
+var dispatchers = new Dictionary<string, Func<RunOptions, IDispatcher>>(StringComparer.OrdinalIgnoreCase)
+{
+    ["dumptruck"] = _ => new Dumptruck(),
+    [RunOptions.BatchDispatcherName] = o => new BatchDispatcher(o.BatchSize, TimeSpan.FromMilliseconds(o.BatchDelayMs), o.BatchWait),
+    ["polite"] = _ => new Polite(TimeSpan.FromMilliseconds(100)),
+};
+```
+
+Then run it: `dotnet run --project ConcurrencyLimits -- --limiter gatekeeper --dispatcher polite`
+
+## What the temperatures mean
+
+`SystemTemperature` is how a rate limiter tells the caller how loaded things are. The team hasn't settled on exact rules yet, but the examples above use this convention:
+
+| Temperature | Was the request started? | What the caller should do |
+|---|---|---|
+| `Cool` | Yes | Carry on. |
+| `Warm` | Yes | Slow down before submitting more. |
+| `Hot` | No: the limiter rejected it and the task has already failed | Wait, then retry the same submission. |
+
+An alternative to rejecting is for a limiter to **queue** requests: return a task that waits for a free slot before calling the factory. That pushes back on the caller without needing Hot at all. Comparing the two approaches is a good experiment.
+
+## Adding a command-line option
+
+If your implementation needs its own setting:
+
+1. In `ConcurrencyLimits/RunOptions.cs`, add a property with its default value, for example `public int PauseMs { get; private set; } = 100;`
+2. Add a `case` for it in `Parse`. Use `NextInt(minimum: ...)` for numbers and `NextValue()` for strings.
+3. Add a line describing it to `Usage`.
+4. Use it when registering your implementation in `Program.cs`, for example `o => new Polite(TimeSpan.FromMilliseconds(o.PauseMs))`.
+
+To make an option valid only with your implementation, follow the pattern the `--batch-*` options use: `Parse` records when one was used and rejects it if a different dispatcher was chosen.
+
+## Project layout
+
+| File | Contents |
+|---|---|
+| `ConcurrencyLimits/Program.cs` | Entry point: registers the limiters and dispatchers, runs the test and prints the summary. |
+| `ConcurrencyLimits/RunOptions.cs` | Command-line parsing and help text. |
+| `ConcurrencyLimits/IRateLimiter.cs` | The rate limiter interface. |
+| `ConcurrencyLimits/TaskYeeter.cs` | The no-op rate limiter. |
+| `ConcurrencyLimits/Dispatchers.cs` | The dispatcher interface, `Submission`, `Dumptruck` and `BatchDispatcher`. |
+| `ConcurrencyLimits/FakeTask.cs` | `FakeApiService`, the request and response types, and the `SystemTemperature`, `ApiResult` and `RateLimitingResult` types. |
+| `ConcurrencyLimits/LogHelper.cs` | Console and log-file output. |
