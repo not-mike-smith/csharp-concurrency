@@ -351,6 +351,6 @@ To make an option valid only with your implementation, follow the pattern the `-
 | `ConcurrencyLimits/LatencyCurve.cs` | The fake APIs' normal response times, described in [How the fake API behaves](#how-the-fake-api-behaves). |
 | `ConcurrencyLimits/FakeEndpoint.cs` | One endpoint of a fake vendor API that degrades under load instead of answering 429, and records every arrival. |
 | `ConcurrencyLimits/EndpointHealth.cs` | `IEndpointHealthModel`, which decides how an endpoint behaves under load, and its supporting types. |
-| `ConcurrencyLimits/DegradingHealthModel.cs` | The health model: Healthy, then Strained (slower, some 5xx), then Down (calls hang until the client times out). |
+| `ConcurrencyLimits/DegradingHealthModel.cs` | The health model: Strained (slower, some 5xx) while more than 1 s worth of requests arrives in a second; Down (calls hang until the client times out) once more than 5 s worth arrives in 5 s, until 15 s pass without that. |
 | `ConcurrencyLimits/FakeClientHost.cs` | The calling machine (a Lambda): every open call holds a file descriptor, and running out throws `SocketException`. |
 | `ConcurrencyLimits/LogHelper.cs` | Console and log-file output. |

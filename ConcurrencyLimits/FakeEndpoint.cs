@@ -13,9 +13,10 @@ public sealed class FakeEndpoint
     private readonly object _lock = new();
     private readonly long _createdAt = Stopwatch.GetTimestamp();
 
-    // Arrival times (time since creation), in order. _windowStart is the first arrival still inside the load window.
+    // Arrival times (time since creation), in order, and the first arrival still inside each load window.
     private readonly List<TimeSpan> _arrivals = new();
-    private int _windowStart;
+    private int _shortWindowStart;
+    private int _longWindowStart;
     private int _inFlight;
     private int _peakInFlight;
 
@@ -48,25 +49,21 @@ public sealed class FakeEndpoint
         {
             var now = Now();
             _arrivals.Add(now);
-            while (now - _arrivals[_windowStart] >= _healthModel.LoadWindow)
-            {
-                _windowStart++;
-            }
-
             _inFlight++;
             _peakInFlight = Math.Max(_peakInFlight, _inFlight);
-
-            // What the capacity allows in one load window; 0 means unlimited.
-            var allowedInWindow = Profile.CapacityPerSecond * _healthModel.LoadWindow.TotalSeconds;
-            var rate = allowedInWindow > 0 ? (_arrivals.Count - _windowStart) / allowedInWindow : 0;
+            var load = new EndpointLoad(
+                LoadOver(_healthModel.ShortWindow, ref _shortWindowStart, now),
+                LoadOver(_healthModel.LongWindow, ref _longWindowStart, now),
+                _inFlight);
 
             // A pending recovery is recorded by PlanCall below, so it gets logged with the rest.
             var transitionsBefore = _healthModel.Transitions.Count;
-            plan = _healthModel.PlanCall(new EndpointLoad(rate, _inFlight), now);
+            plan = _healthModel.PlanCall(load, now);
             for (var i = transitionsBefore; i < _healthModel.Transitions.Count; i++)
             {
                 var t = _healthModel.Transitions[i];
-                LogHelper.LogToFile($"{Profile.Name} is now {t.To} (load {t.Rate:F2} at {t.At.TotalSeconds:F2}s)");
+                var cause = t.Load is { } l ? $"load {l}" : "recovered";
+                LogHelper.LogToFile($"{Profile.Name} is now {t.To} at {t.At.TotalSeconds:F2}s ({cause})");
             }
         }
 
@@ -131,6 +128,22 @@ public sealed class FakeEndpoint
     {
         var pending = _healthModel.PendingTransition(now);
         return pending is { } transition ? _healthModel.Transitions.Append(transition) : _healthModel.Transitions;
+    }
+
+    /// <summary>
+    /// Arrivals within <paramref name="window"/> of <paramref name="now"/>, divided by what the capacity allows in
+    /// that window; 0 if the capacity is unlimited. Moves <paramref name="windowStart"/> past arrivals that have
+    /// left the window. Call under the lock.
+    /// </summary>
+    private double LoadOver(TimeSpan window, ref int windowStart, TimeSpan now)
+    {
+        while (now - _arrivals[windowStart] >= window)
+        {
+            windowStart++;
+        }
+
+        var allowed = Profile.CapacityPerSecond * window.TotalSeconds;
+        return allowed > 0 ? (_arrivals.Count - windowStart) / allowed : 0;
     }
 
     private TimeSpan Now() => Stopwatch.GetElapsedTime(_createdAt);
