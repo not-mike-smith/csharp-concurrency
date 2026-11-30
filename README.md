@@ -41,19 +41,35 @@ dotnet run -- --count 30
 
 | Option | Default | What it does |
 |---|---|---|
+| `--scenario <name>` | `simple` | Which workload to run: `simple` (described below) or `fanout` (see [The fan-out scenario](#the-fan-out-scenario)). |
 | `--limiter <name>` | `yeeter` | Which `IRateLimiter` to use. See [Built-in implementations](#built-in-implementations). |
 | `--dispatcher <name>` | `dumptruck` | Which `IDispatcher` to use. |
-| `--count <n>` | `1000` | Requests to send **per method**. The fake API has two methods, so a run sends `2n` requests in total. |
-| `--max-connections <n>` | `100` | How many calls the fake API can handle at once. Any call beyond that throws `InvalidOperationException: Ran out of connections!` |
 | `--timeout-ms <n>` | `10000` | How long a call waits for a response before giving up. A timed-out call returns `ApiResult.Timeout` and frees its connection. |
 | `--log-file <path>` | `logs/run-<timestamp>.log` | Where to write the per-request log. Relative paths are relative to the directory you run from. |
 | `-h`, `--help` | | Print the options and the available limiter and dispatcher names. |
+
+These apply only with `--scenario simple` (the default). Passing them with `--scenario fanout` is an error:
+
+| Option | Default | What it does |
+|---|---|---|
+| `--count <n>` | `1000` | Requests to send **per method**. The fake API has two methods, so a run sends `2n` requests in total. |
+| `--max-connections <n>` | `100` | How many calls the fake API can handle at once. Any call beyond that throws `InvalidOperationException: Ran out of connections!` |
+
+These apply only with `--scenario fanout`. Passing them with `--scenario simple` is an error:
+
+| Option | Default | What it does |
+|---|---|---|
+| `--elements <n>` | `600` | Elements to process. Each one makes 30 calls. |
+| `--fd-limit <n>` | `1024` | File descriptors the client process may have open (Lambda's limit). Each call in flight uses one. |
+| `--fd-reserved <n>` | `100` | File descriptors already used by the platform, so not available for calls. |
+| `--latency-scale <x>` | `1.0` | Multiplies every response time, to simulate a slower API. |
+| `--capacity-factor <x>` | `1.0` | The endpoints' real capacity as a fraction of their advertised limit. Below 1.0, an endpoint struggles even when its limit is respected. |
 
 These apply only with `--dispatcher batch`. Passing them with any other dispatcher is an error:
 
 | Option | Default | What it does |
 |---|---|---|
-| `--batch-size <n>` | `100` | Units per batch. Each request is its own unit, so this is requests per batch. |
+| `--batch-size <n>` | `100` | Units per batch: requests with `--scenario simple`, elements with `--scenario fanout`. |
 | `--batch-delay-ms <n>` | `1000` | Delay between batches, in milliseconds. `0` is allowed. |
 | `--batch-wait` | off | Wait for every call in a batch to finish before the delay. Without it, a new batch starts after the delay even if earlier calls are still running. |
 
@@ -111,6 +127,38 @@ The log file has one line for every request sent and every response received, pl
 - **Errors.** About 0.4% of calls return `ApiResult.Over400`. Whether a call fails depends on its request ID, not on load.
 
 As a rough guide, with the defaults the API can sustain about 35–40 requests per second: 100 connections ÷ about 2.6 s average call time (the timeout cuts off the long tail). Anything that starts requests faster than that for long will run out of connections.
+
+## The fan-out scenario
+
+`--scenario fanout` (in `FanOutScenario.cs`) simulates a process that calls 10 vendor endpoints for every element it processes:
+
+| Endpoints | Calls per element | Advertised limit |
+|---|---|---|
+| E1, E2 | 8 each | 60/s |
+| E3 | 7 | 60/s |
+| E4–E10 | 1 each | 10/s |
+
+That's 30 calls per element. Each element is one unit, so `--dispatcher batch --batch-size 60` submits 60 elements (1,800 calls) per batch.
+
+**The client** (`FakeClientHost`) has `--fd-limit` file descriptors, of which `--fd-reserved` are already in use. Every call in flight holds one. A call that can't get one fails immediately with `SocketException: Too many open files`, as .NET does on Linux.
+
+**The endpoints** (`FakeEndpoint`) never answer 429. Past their capacity (`--capacity-factor` × the advertised limit) they degrade:
+
+- **Strained** while more than 1 s worth of requests arrives within a second: slower and some 5xx, up to 3× latency and 10% 5xx.
+- **Down** once more than 5 s worth arrives within 5 s: calls hang until the client times out. It recovers 15 s after the 5 s window was last overloaded.
+
+Response times otherwise follow the same curve as the simple scenario, multiplied by `--latency-scale`.
+
+**No retries.** An element fails as soon as any of its calls doesn't return `Ok`. Its cancellation token is then cancelled, so a limiter that honours the token can drop the element's calls that it hasn't released yet.
+
+The summary adds:
+
+- **Peak FDs in use**, including the reserved ones.
+- **Elements** complete and failed, and complete elements per second, the throughput that matters.
+- **Calls**: how many the limiter released, how many reached the vendor, how many the limiter dropped after cancellation, and how many were cancelled after release. **Wasted calls** went to the vendor after their element had already failed.
+- **A traffic table per endpoint**: calls that arrived, the most in any 1 s and any 5 s, how long calls waited in the limiter, and how long the endpoint spent Healthy, Strained and Down.
+- **A results table per endpoint**, like the simple scenario's.
+- **Vendor limits: RESPECTED or VIOLATED.** The vendor's rule, as we understand it, is no more than 5 s worth of requests in any 5 s. Any endpoint over it fails the run, whether or not it went down.
 
 ## How a run fits together
 
@@ -341,6 +389,7 @@ To make an option valid only with your implementation, follow the pattern the `-
 | `ConcurrencyLimits/Program.cs` | Entry point: registers the limiters and dispatchers, runs the scenario and prints the summary. |
 | `ConcurrencyLimits/IScenario.cs` | The scenario interface. |
 | `ConcurrencyLimits/SimpleScenario.cs` | The two-method workload described in this README. |
+| `ConcurrencyLimits/FanOutScenario.cs` | The fan-out workload: 30 calls per element to 10 rate-limited endpoints. |
 | `ConcurrencyLimits/Outcome.cs` | Tallies and prints the results for one endpoint. |
 | `ConcurrencyLimits/EndpointProfile.cs` | The endpoint a request is for: its name, advertised rate limit, real capacity and calls per element. |
 | `ConcurrencyLimits/RunOptions.cs` | Command-line parsing and help text. |

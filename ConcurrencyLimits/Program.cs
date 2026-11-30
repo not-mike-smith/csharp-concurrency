@@ -33,7 +33,9 @@ if (options.ShowHelp)
 LogHelper.OpenLogFile(options.LogFile);
 try
 {
-    IScenario scenario = new SimpleScenario(options);
+    IScenario scenario = options.Scenario.Equals(RunOptions.FanOutScenarioName, StringComparison.OrdinalIgnoreCase)
+        ? new FanOutScenario(options)
+        : new SimpleScenario(options);
     var rateLimiter = limiters[options.Limiter](options);
     var dispatcher = dispatchers[options.Dispatcher](options);
     var temperatureCounts = new Dictionary<SystemTemperature, int>();

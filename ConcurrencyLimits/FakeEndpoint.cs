@@ -28,6 +28,12 @@ public sealed class FakeEndpoint
 
     public EndpointProfile Profile { get; }
 
+    /// <summary>Calls that have reached this endpoint.</summary>
+    public int Arrivals
+    {
+        get { lock (_lock) { return _arrivals.Count; } }
+    }
+
     public int PeakInFlight
     {
         get { lock (_lock) { return _peakInFlight; } }
