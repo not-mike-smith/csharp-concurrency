@@ -13,7 +13,12 @@ public sealed class RunOptions
     public string Scenario { get; private set; } = SimpleScenarioName;
     public string Limiter { get; private set; } = "yeeter";
     public string Dispatcher { get; private set; } = "dumptruck";
-    public int TimeoutMs { get; private set; } = (int)FakeApiService.DefaultTimeout.TotalMilliseconds;
+    private int? _timeoutMs;
+
+    /// <summary>The --timeout-ms value, or the chosen scenario's default if it wasn't given.</summary>
+    public int TimeoutMs => _timeoutMs ?? (int)(IsFanOut ? FakeClientHost.DefaultTimeout : FakeApiService.DefaultTimeout).TotalMilliseconds;
+
+    public bool IsFanOut => Scenario.Equals(FanOutScenarioName, StringComparison.OrdinalIgnoreCase);
     public string LogFile { get; private set; } = Path.Combine("logs", $"run-{DateTime.Now:yyyyMMdd-HHmmss}.log");
 
     // --scenario simple
@@ -38,7 +43,8 @@ public sealed class RunOptions
           --scenario <name>        Workload to run: {string.Join(", ", ScenarioNames)} (default: {SimpleScenarioName})
           --limiter <name>         Rate limiter to use: {string.Join(", ", limiterNames)} (default: yeeter)
           --dispatcher <name>      How requests are submitted: {string.Join(", ", dispatcherNames)} (default: dumptruck)
-          --timeout-ms <n>         How long a call waits for a response before timing out (default: {FakeApiService.DefaultTimeout.TotalMilliseconds})
+          --timeout-ms <n>         How long a call waits for a response before timing out
+                                   (default: {FakeApiService.DefaultTimeout.TotalMilliseconds} for {SimpleScenarioName}, {FakeClientHost.DefaultTimeout.TotalMilliseconds} for {FanOutScenarioName})
           --log-file <path>        Where to write the per-request log (default: logs/run-<timestamp>.log)
           -h, --help               Show this help
 
@@ -88,7 +94,7 @@ public sealed class RunOptions
                     options.Dispatcher = NextName(dispatcherNames, "dispatcher");
                     break;
                 case "--timeout-ms":
-                    options.TimeoutMs = NextInt(minimum: 1);
+                    options._timeoutMs = NextInt(minimum: 1);
                     break;
                 case "--log-file":
                     options.LogFile = NextValue();

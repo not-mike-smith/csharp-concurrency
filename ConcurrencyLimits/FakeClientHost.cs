@@ -12,6 +12,9 @@ public sealed class FakeClientHost
     public const int DefaultFdLimit = 1024;
     public const int DefaultFdReserved = 100;
 
+    /// <summary>The production HTTP timeout. Longer than the slowest normal response, so healthy calls never time out.</summary>
+    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
+
     private readonly SemaphoreSlim _sockets;
     private readonly object _statsLock = new();
     private int _openSockets;
@@ -26,7 +29,7 @@ public sealed class FakeClientHost
 
         FdLimit = fdLimit;
         FdReserved = fdReserved;
-        Timeout = timeout ?? FakeApiService.DefaultTimeout;
+        Timeout = timeout ?? DefaultTimeout;
         _sockets = new SemaphoreSlim(fdLimit - fdReserved, fdLimit - fdReserved);
     }
 

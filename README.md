@@ -44,7 +44,7 @@ dotnet run -- --count 30
 | `--scenario <name>` | `simple` | Which workload to run: `simple` (described below) or `fanout` (see [The fan-out scenario](#the-fan-out-scenario)). |
 | `--limiter <name>` | `yeeter` | Which `IRateLimiter` to use. See [Built-in implementations](#built-in-implementations). |
 | `--dispatcher <name>` | `dumptruck` | Which `IDispatcher` to use. |
-| `--timeout-ms <n>` | `10000` | How long a call waits for a response before giving up. A timed-out call returns `ApiResult.Timeout` and frees its connection. |
+| `--timeout-ms <n>` | `10000` (simple), `30000` (fanout) | How long a call waits for a response before giving up. A timed-out call returns `ApiResult.Timeout` and frees its connection. The fan-out default is the production timeout; it is longer than the slowest normal response, so only calls to a struggling endpoint time out. |
 | `--log-file <path>` | `logs/run-<timestamp>.log` | Where to write the per-request log. Relative paths are relative to the directory you run from. |
 | `-h`, `--help` | | Print the options and the available limiter and dispatcher names. |
 
@@ -147,7 +147,7 @@ That's 30 calls per element. Each element is one unit, so `--dispatcher batch --
 - **Strained** while more than 1 s worth of requests arrives within a second: slower and some 5xx, up to 3× latency and 10% 5xx.
 - **Down** once more than 5 s worth arrives within 5 s: calls hang until the client times out. It recovers 15 s after the 5 s window was last overloaded.
 
-Response times otherwise follow the same curve as the simple scenario, multiplied by `--latency-scale`.
+Response times otherwise follow the same curve as the simple scenario, multiplied by `--latency-scale`. The default timeout is 30 s, the production value, so a healthy call never times out (the curve tops out at 30 s). That matters because there are no retries: with a 10 s timeout about 14% of calls time out, and only about 1% of elements would succeed.
 
 **No retries.** An element fails as soon as any of its calls doesn't return `Ok`. Its cancellation token is then cancelled, so a limiter that honours the token can drop the element's calls that it hasn't released yet.
 

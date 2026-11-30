@@ -33,7 +33,7 @@ if (options.ShowHelp)
 LogHelper.OpenLogFile(options.LogFile);
 try
 {
-    IScenario scenario = options.Scenario.Equals(RunOptions.FanOutScenarioName, StringComparison.OrdinalIgnoreCase)
+    IScenario scenario = options.IsFanOut
         ? new FanOutScenario(options)
         : new SimpleScenario(options);
     var rateLimiter = limiters[options.Limiter](options);
