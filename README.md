@@ -85,9 +85,9 @@ All requests submitted after 0.05s, waiting for them to finish...
 Finished in 10.04s
 Temperatures: Cool=2000, Warm=0, Hot=0
 Peak concurrent calls: 100 / 100
-Method1: Ok=50, Timeout=8, Over400=0, threw=942
+Method1: Ok=50, Timeout=8, Over400=0, ServerError=0, threw=942
     942 x InvalidOperationException: Ran out of connections!
-Method2: Ok=49, Timeout=8, Over400=0, threw=943
+Method2: Ok=49, Timeout=8, Over400=0, ServerError=0, threw=943
     943 x InvalidOperationException: Ran out of connections!
 ```
 
@@ -95,7 +95,7 @@ Method2: Ok=49, Timeout=8, Over400=0, threw=943
 - **Finished in**: total time until every request has completed.
 - **Peak concurrent calls**: the most calls the fake API had running at once. Reaching the maximum means requests were probably being rejected.
 - **Temperatures**: how many times the rate limiter answered Cool, Warm or Hot. A retry counts as another answer, so this total can be larger than the number of requests.
-- **Ok / Timeout / Over400**: the `ApiResult` of each request that reached the API. Each request is counted once, by its last attempt.
+- **Ok / Timeout / Over400 / ServerError**: the `ApiResult` of each request that reached the API. Each request is counted once, by its last attempt. `FakeApiService` never returns `ServerError`; it is for endpoints that fail under load.
 - **threw**: requests whose task failed with an exception, grouped by exception type and message underneath. "Ran out of connections" means the API's limit was exceeded. A rate limiter that rejects requests itself shows up here too, as its own exception type.
 - **NEVER SUBMITTED**: only shown if a dispatcher returned without submitting every request, which is a bug in the dispatcher.
 
@@ -342,10 +342,15 @@ To make an option valid only with your implementation, follow the pattern the `-
 | `ConcurrencyLimits/IScenario.cs` | The scenario interface. |
 | `ConcurrencyLimits/SimpleScenario.cs` | The two-method workload described in this README. |
 | `ConcurrencyLimits/Outcome.cs` | Tallies and prints the results for one endpoint. |
-| `ConcurrencyLimits/EndpointProfile.cs` | Identifies the endpoint a request is for. |
+| `ConcurrencyLimits/EndpointProfile.cs` | The endpoint a request is for: its name, advertised rate limit, real capacity and calls per element. |
 | `ConcurrencyLimits/RunOptions.cs` | Command-line parsing and help text. |
 | `ConcurrencyLimits/IRateLimiter.cs` | The rate limiter interface. |
 | `ConcurrencyLimits/TaskYeeter.cs` | The no-op rate limiter. |
 | `ConcurrencyLimits/Dispatchers.cs` | The dispatcher interface, `Submission`, `WorkUnit`, `Dumptruck` and `BatchDispatcher`. |
 | `ConcurrencyLimits/FakeTask.cs` | `FakeApiService`, the request and response types, and the `SystemTemperature`, `ApiResult` and `RateLimitingResult` types. |
+| `ConcurrencyLimits/LatencyCurve.cs` | The fake APIs' normal response times, described in [How the fake API behaves](#how-the-fake-api-behaves). |
+| `ConcurrencyLimits/FakeEndpoint.cs` | One endpoint of a fake vendor API that degrades under load instead of answering 429, and records every arrival. |
+| `ConcurrencyLimits/EndpointHealth.cs` | `IEndpointHealthModel`, which decides how an endpoint behaves under load, and its supporting types. |
+| `ConcurrencyLimits/DegradingHealthModel.cs` | The health model: Healthy, then Strained (slower, some 5xx), then Down (calls hang until the client times out). |
+| `ConcurrencyLimits/FakeClientHost.cs` | The calling machine (a Lambda): every open call holds a file descriptor, and running out throws `SocketException`. |
 | `ConcurrencyLimits/LogHelper.cs` | Console and log-file output. |
