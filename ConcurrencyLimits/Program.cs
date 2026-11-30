@@ -4,6 +4,8 @@ using ConcurrencyLimits;
 var limiters = new Dictionary<string, Func<RunOptions, IRateLimiter>>(StringComparer.OrdinalIgnoreCase)
 {
     ["yeeter"] = _ => new TaskYeeter(),
+    ["skilift"] = _ => new SkiLift(TimeSpan.FromSeconds(1)),
+    ["tokenbucket"] = _ => new TokenBucketLimiter(),
 };
 
 var dispatchers = new Dictionary<string, Func<RunOptions, IDispatcher>>(StringComparer.OrdinalIgnoreCase)

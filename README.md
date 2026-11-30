@@ -12,6 +12,7 @@ Two built-in "theoretical zero point" implementations do no limiting at all, so 
 ## Requirements
 
 - [.NET 10 SDK](https://dotnet.microsoft.com/download)
+- The `System.Threading.RateLimiting` NuGet package, which `dotnet build` restores automatically.
 
 ## Building and running
 
@@ -186,6 +187,8 @@ A **work unit** (`WorkUnit`) groups submissions that belong together, such as al
 | Name | Kind | What it does |
 |---|---|---|
 | `yeeter` | rate limiter (`TaskYeeter`) | Starts every request immediately and always reports Cool. A zero point: no limiting at all. |
+| `skilift` | rate limiter (`SkiLift`) | The production limiter. Per endpoint, a `SemaphoreSlim` with one "chair" per request its limit allows per second. A request takes a chair, waits 1 s, frees the chair, and only then starts its call. Never over the limit in any second, but every call waits at least 1 s, calls in flight aren't tracked, and cancellation is ignored. Endpoints without a limit skip it. |
+| `tokenbucket` | rate limiter (`TokenBucketLimiter`) | A queueing `TokenBucketRateLimiter` per endpoint (from `System.Threading.RateLimiting`), with a burst of a tenth of the limit and a refill rate of the limit minus the burst, so never over the limit in any second. Drops queued requests when their token is cancelled. Doesn't track calls in flight. Reports Warm when a request had to queue. |
 | `dumptruck` | dispatcher (`Dumptruck`) | Submits every request immediately, in one tight loop. A zero point: no pacing at all. |
 | `batch` | dispatcher (`BatchDispatcher`) | Submits fixed-size batches with a delay between them, like code that saves to the DB periodically. Ignores the temperature. |
 
@@ -226,7 +229,7 @@ This limiter rejects new requests once `maxInFlight` are running, and reports Wa
 ```csharp
 namespace ConcurrencyLimits;
 
-public class RateLimitRejectedException() : Exception("Rejected by the rate limiter");
+// RateLimitRejectedException is defined in TokenBucketLimiter.cs; reuse it for rejected requests.
 
 public class Gatekeeper(int maxInFlight) : IRateLimiter
 {
@@ -395,6 +398,8 @@ To make an option valid only with your implementation, follow the pattern the `-
 | `ConcurrencyLimits/RunOptions.cs` | Command-line parsing and help text. |
 | `ConcurrencyLimits/IRateLimiter.cs` | The rate limiter interface. |
 | `ConcurrencyLimits/TaskYeeter.cs` | The no-op rate limiter. |
+| `ConcurrencyLimits/SkiLift.cs` | The production "ski-lift" rate limiter. |
+| `ConcurrencyLimits/TokenBucketLimiter.cs` | Token buckets per endpoint, and `RateLimitRejectedException`. |
 | `ConcurrencyLimits/Dispatchers.cs` | The dispatcher interface, `Submission`, `WorkUnit`, `Dumptruck` and `BatchDispatcher`. |
 | `ConcurrencyLimits/FakeTask.cs` | `FakeApiService`, the request and response types, and the `SystemTemperature`, `ApiResult` and `RateLimitingResult` types. |
 | `ConcurrencyLimits/LatencyCurve.cs` | The fake APIs' normal response times, described in [How the fake API behaves](#how-the-fake-api-behaves). |
