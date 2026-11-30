@@ -53,7 +53,7 @@ These apply only with `--dispatcher batch`. Passing them with any other dispatch
 
 | Option | Default | What it does |
 |---|---|---|
-| `--batch-size <n>` | `100` | Requests per batch. |
+| `--batch-size <n>` | `100` | Units per batch. Each request is its own unit, so this is requests per batch. |
 | `--batch-delay-ms <n>` | `1000` | Delay between batches, in milliseconds. `0` is allowed. |
 | `--batch-wait` | off | Wait for every call in a batch to finish before the delay. Without it, a new batch starts after the delay even if earlier calls are still running. |
 
@@ -83,8 +83,8 @@ Requests: 1000 x 2 methods, max connections: 100, timeout: 10000ms
 Request log: /path/to/logs/run-20261008-142000.log
 All requests submitted after 0.05s, waiting for them to finish...
 Finished in 10.04s
-Peak concurrent calls: 100 / 100
 Temperatures: Cool=2000, Warm=0, Hot=0
+Peak concurrent calls: 100 / 100
 Method1: Ok=50, Timeout=8, Over400=0, threw=942
     942 x InvalidOperationException: Ran out of connections!
 Method2: Ok=49, Timeout=8, Over400=0, threw=943
@@ -115,7 +115,7 @@ As a rough guide, with the defaults the API can sustain about 35–40 requests p
 ## How a run fits together
 
 ```
-Program.cs ──builds──▶ list of submissions (nothing started yet)
+IScenario.BuildUnits ──builds──▶ list of work units, each holding submissions (nothing started yet)
      │
      ▼
 IDispatcher.DispatchAsync      decides when each submission is invoked
@@ -127,7 +127,11 @@ IRateLimiter.ApplyRateLimit    decides whether/when the API call actually starts
 FakeApiService.Method1/Method2
 ```
 
-A **submission** is a `Func<Submission>`. Invoking it passes one request to the rate limiter and returns a `Submission`, which contains the request's `Task` and the `SystemTemperature` the limiter reported. Nothing reaches the rate limiter until the dispatcher invokes the submission.
+A **scenario** (`IScenario`) is the workload: which requests are made, to which fake API, and how the results are summarised. `SimpleScenario` is the one described in this README: `--count` requests to each of `Method1` and `Method2`.
+
+A **submission** is a `Func<Submission>`. Invoking it passes one request to the rate limiter and returns a `Submission`, which contains the endpoint the request was for, the request's `Task` and the `SystemTemperature` the limiter reported. Nothing reaches the rate limiter until the dispatcher invokes the submission.
+
+A **work unit** (`WorkUnit`) groups submissions that belong together, such as all the calls needed to process one element. In `SimpleScenario` each unit holds a single request.
 
 ## Built-in implementations
 
@@ -144,18 +148,26 @@ A **submission** is a `Func<Submission>`. Invoking it passes one request to the 
 ```csharp
 public interface IRateLimiter
 {
-    RateLimitingResult<TResult> ApplyRateLimit<TResult>(Func<Task<TResult>> taskFactory);
+    RateLimitingResult<TResult> ApplyRateLimit<TResult>(
+        EndpointProfile endpoint,
+        Func<CancellationToken, Task<TResult>> taskFactory,
+        CancellationToken cancellationToken);
 }
 ```
 
-You receive a **factory**, not a running task. Invoking `taskFactory()` is what starts the API call, so your limiter controls whether and when that happens. You return:
+You receive a **factory**, not a running task. Invoking `taskFactory(cancellationToken)` is what starts the API call, so your limiter controls whether and when that happens. You also receive:
+
+- `endpoint`: which endpoint the request is for, so you can keep separate limits per endpoint.
+- `cancellationToken`: cancelled when the request is no longer wanted. If your limiter is still holding the request (for example, queueing it), drop it without invoking the factory: return a cancelled task, for example by letting `OperationCanceledException` escape an `async` method.
+
+You return:
 
 - `Task`: the task the caller will wait on for the response.
 - `Temperature`: how loaded you think the system is. See [What the temperatures mean](#what-the-temperatures-mean).
 
 Rules to follow:
 
-- **Return quickly; never block.** `ApplyRateLimit` is synchronous and dispatchers call it in a loop, so blocking (for example `Thread.Sleep` or `.Wait()`) stalls the whole run. To delay a request, return a `Task` that starts the call later, for example an `async` method that awaits something before calling `taskFactory()`.
+- **Return quickly; never block.** `ApplyRateLimit` is synchronous and dispatchers call it in a loop, so blocking (for example `Thread.Sleep` or `.Wait()`) stalls the whole run. To delay a request, return a `Task` that starts the call later, for example an `async` method that awaits something before calling `taskFactory(cancellationToken)`.
 - **`ApplyRateLimit` is called one request at a time**, never concurrently. But the tasks you return complete on thread-pool threads, so any state that is changed when a call finishes (such as an in-flight counter) must be thread-safe: use `Interlocked`, `lock`, or `SemaphoreSlim`.
 - **To reject a request**, don't invoke the factory. Return a task that has already failed, using a dedicated exception type so it is counted separately from the API's own errors, and report `Hot`.
 
@@ -172,7 +184,10 @@ public class Gatekeeper(int maxInFlight) : IRateLimiter
 {
     private int _inFlight;
 
-    public RateLimitingResult<TResult> ApplyRateLimit<TResult>(Func<Task<TResult>> taskFactory)
+    public RateLimitingResult<TResult> ApplyRateLimit<TResult>(
+        EndpointProfile endpoint,
+        Func<CancellationToken, Task<TResult>> taskFactory,
+        CancellationToken cancellationToken)
     {
         if (Volatile.Read(ref _inFlight) >= maxInFlight)
         {
@@ -187,16 +202,17 @@ public class Gatekeeper(int maxInFlight) : IRateLimiter
         var inFlight = Interlocked.Increment(ref _inFlight);
         return new RateLimitingResult<TResult>
         {
-            Task = RunThenRelease(taskFactory),
+            Task = RunThenRelease(taskFactory, cancellationToken),
             Temperature = inFlight >= maxInFlight * 0.8 ? SystemTemperature.Warm : SystemTemperature.Cool,
         };
     }
 
-    private async Task<TResult> RunThenRelease<TResult>(Func<Task<TResult>> taskFactory)
+    private async Task<TResult> RunThenRelease<TResult>(
+        Func<CancellationToken, Task<TResult>> taskFactory, CancellationToken cancellationToken)
     {
         try
         {
-            return await taskFactory();
+            return await taskFactory(cancellationToken);
         }
         finally
         {
@@ -233,13 +249,15 @@ Passing `o.MaxConnections` in, as above, means the limiter knows the API's exact
 ```csharp
 public interface IDispatcher
 {
-    Task DispatchAsync(IReadOnlyList<Func<Submission>> submissions);
+    Task DispatchAsync(IReadOnlyList<WorkUnit> units);
 }
 
-public readonly record struct Submission(Task Task, SystemTemperature Temperature);
+public sealed record WorkUnit(int Index, IReadOnlyList<Func<Submission>> Submissions);
+
+public readonly record struct Submission(EndpointProfile Endpoint, Task Task, SystemTemperature Temperature);
 ```
 
-Your dispatcher must invoke every submission. Rules to follow:
+Your dispatcher must invoke every submission of every unit. Rules to follow:
 
 - **One at a time, never concurrently.** This mirrors production, where the calling code shares an EF `DbContext` that breaks if used from more than one thread. Awaiting between submissions is fine; starting several submissions in parallel (for example with `Parallel.ForEach` or `Task.Run`) is not.
 - **Return once everything has been submitted.** You don't have to wait for the calls to finish; `Program.cs` waits for them afterwards.
@@ -255,9 +273,9 @@ namespace ConcurrencyLimits;
 
 public class Polite(TimeSpan pause) : IDispatcher
 {
-    public async Task DispatchAsync(IReadOnlyList<Func<Submission>> submissions)
+    public async Task DispatchAsync(IReadOnlyList<WorkUnit> units)
     {
-        foreach (var submit in submissions)
+        foreach (var submit in units.SelectMany(unit => unit.Submissions))
         {
             var submission = submit();
             while (submission.Temperature == SystemTemperature.Hot)
@@ -320,10 +338,14 @@ To make an option valid only with your implementation, follow the pattern the `-
 
 | File | Contents |
 |---|---|
-| `ConcurrencyLimits/Program.cs` | Entry point: registers the limiters and dispatchers, runs the test and prints the summary. |
+| `ConcurrencyLimits/Program.cs` | Entry point: registers the limiters and dispatchers, runs the scenario and prints the summary. |
+| `ConcurrencyLimits/IScenario.cs` | The scenario interface. |
+| `ConcurrencyLimits/SimpleScenario.cs` | The two-method workload described in this README. |
+| `ConcurrencyLimits/Outcome.cs` | Tallies and prints the results for one endpoint. |
+| `ConcurrencyLimits/EndpointProfile.cs` | Identifies the endpoint a request is for. |
 | `ConcurrencyLimits/RunOptions.cs` | Command-line parsing and help text. |
 | `ConcurrencyLimits/IRateLimiter.cs` | The rate limiter interface. |
 | `ConcurrencyLimits/TaskYeeter.cs` | The no-op rate limiter. |
-| `ConcurrencyLimits/Dispatchers.cs` | The dispatcher interface, `Submission`, `Dumptruck` and `BatchDispatcher`. |
+| `ConcurrencyLimits/Dispatchers.cs` | The dispatcher interface, `Submission`, `WorkUnit`, `Dumptruck` and `BatchDispatcher`. |
 | `ConcurrencyLimits/FakeTask.cs` | `FakeApiService`, the request and response types, and the `SystemTemperature`, `ApiResult` and `RateLimitingResult` types. |
 | `ConcurrencyLimits/LogHelper.cs` | Console and log-file output. |

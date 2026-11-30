@@ -27,7 +27,7 @@ public sealed class RunOptions
           -h, --help               Show this help
 
         Options for --dispatcher {BatchDispatcherName}:
-          --batch-size <n>         Requests per batch (default: 100)
+          --batch-size <n>         Units per batch; each request is one unit (default: 100)
           --batch-delay-ms <n>     Delay between batches in milliseconds (default: 1000)
           --batch-wait             Wait for every call in a batch to finish before the delay (default: off)
         """;
