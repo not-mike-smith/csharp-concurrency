@@ -2,7 +2,7 @@
 # Runs the fan-out experiments that compare rate-limiting strategies. See "The fan-out experiments" in README.md.
 #
 # Usage: ./experiments.sh [--parallel] [run ...]
-#   With no run names, runs them all, one after another (about 45 minutes). Each run's summary goes to
+#   With no run names, runs them all, one after another (about 75 minutes). Each run's summary goes to
 #   logs/experiments/<run>.txt and its per-request log to logs/experiments/<run>.log. --parallel starts the
 #   runs at the same time: they are mostly waiting, so it's much faster, but the extra CPU contention adds
 #   timing jitter, which affects whether the ski-lift goes over the vendor's limit.
@@ -14,25 +14,45 @@ FANOUT="--scenario fanout --elements 600"
 BATCH60="--dispatcher batch --batch-size 60 --batch-wait --batch-delay-ms 0"
 BATCH30="--dispatcher batch --batch-size 30 --batch-wait --batch-delay-ms 0"
 
-# The core runs, A, B and T2, make the case; the others support it.
+# A degraded vendor: endpoints whose real capacity is 70% of what they advertise. The ski-lift then sends them
+# 1.43x their capacity and the token buckets 1.29x, both enough to take them down.
+DEGRADED="--capacity-factor 0.7"
+
+# The core runs (A, B, A2, T2 and their guarded counterparts) make the case; the others support it.
 declare -A RUNS=(
+  # --- Today: the production ski-lift ---
   # Core: production as it ran. Ski-lift, batches of 60, healthy vendor.
   [A]="$FANOUT --limiter skilift $BATCH60"
-  # Core: the incident. Production with endpoints whose real capacity is 80% of what they advertise.
-  [B]="$FANOUT --limiter skilift $BATCH60 --capacity-factor 0.8"
-  # Core: replacing the ski-lift with token buckets (within limits, with cancellation) but without
-  # tracking connections or batching, against B's vendor.
-  [T2]="$FANOUT --limiter tokenbucket --dispatcher dumptruck --capacity-factor 0.8"
-  # Supporting: the ski-lift without batching, healthy vendor.
+  # Core: the incident. Production against the degraded vendor.
+  [B]="$FANOUT --limiter skilift $BATCH60 $DEGRADED"
+  # Core: the ski-lift without batching, healthy vendor.
   [A2]="$FANOUT --limiter skilift --dispatcher dumptruck"
-  # Supporting: tuning the batch size down to survive B's vendor.
-  [C]="$FANOUT --limiter skilift $BATCH30 --capacity-factor 0.8"
+  # Supporting: production against a vendor at 80% capacity, which it survives, barely.
+  [B8]="$FANOUT --limiter skilift $BATCH60 --capacity-factor 0.8"
+  # Supporting: tuning the batch size down to survive the degraded vendor.
+  [C]="$FANOUT --limiter skilift $BATCH30 $DEGRADED"
   # Supporting: the tuned batch size after a code change adds 5 calls per element.
-  [D]="$FANOUT --limiter skilift $BATCH30 --capacity-factor 0.8 --profile grown"
-  # Supporting: token buckets with production's batching, against B's vendor.
-  [T]="$FANOUT --limiter tokenbucket $BATCH60 --capacity-factor 0.8"
+  [D]="$FANOUT --limiter skilift $BATCH30 $DEGRADED --profile grown"
+
+  # --- Rate limiting alone: token buckets, within limits and with cancellation, no connection tracking ---
+  # Core: without batching, against the degraded vendor.
+  [T2]="$FANOUT --limiter tokenbucket --dispatcher dumptruck $DEGRADED"
+  # Supporting: with production's batching, against the degraded vendor.
+  [T]="$FANOUT --limiter tokenbucket $BATCH60 $DEGRADED"
+
+  # --- The replacement: in-flight cap + token buckets (+ optional bulkheads) ---
+  # Core: A's conditions.
+  [E]="$FANOUT --limiter guarded $BATCH60"
+  # Core: A2's conditions (no batching, healthy vendor).
+  [F]="$FANOUT --limiter guarded --dispatcher dumptruck"
+  # Core: B's conditions (batches of 60, degraded vendor).
+  [E7]="$FANOUT --limiter guarded $BATCH60 $DEGRADED"
+  # Core: T2's conditions (no batching, degraded vendor).
+  [F7]="$FANOUT --limiter guarded --dispatcher dumptruck $DEGRADED"
+  # Supporting: F7 with bulkheads, so the struggling endpoints can't hold every slot.
+  [F7B]="$FANOUT --limiter guarded-bulkhead --dispatcher dumptruck $DEGRADED"
 )
-ORDER=(A B T2 A2 C D T)
+ORDER=(A B A2 B8 C D T2 T E F E7 F7 F7B)
 
 parallel=false
 if [[ "${1:-}" == "--parallel" ]]; then parallel=true; shift; fi

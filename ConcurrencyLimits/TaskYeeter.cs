@@ -13,4 +13,6 @@ public class TaskYeeter : IRateLimiter
             Temperature = SystemTemperature.Cool
         };
     }
+
+    public override string ToString() => "TaskYeeter";
 }

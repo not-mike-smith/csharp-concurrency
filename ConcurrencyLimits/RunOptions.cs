@@ -5,6 +5,7 @@ namespace ConcurrencyLimits;
 public sealed class RunOptions
 {
     public const string BatchDispatcherName = "batch";
+    public static readonly IReadOnlyList<string> GuardedLimiterNames = ["guarded", "guarded-bulkhead"];
     public const string SimpleScenarioName = "simple";
     public const string FanOutScenarioName = "fanout";
     public static readonly IReadOnlyList<string> ScenarioNames = [SimpleScenarioName, FanOutScenarioName];
@@ -37,6 +38,15 @@ public sealed class RunOptions
     public double LatencyScale { get; private set; } = 1.0;
     public double CapacityFactor { get; private set; } = 1.0;
 
+    // --limiter guarded / guarded-bulkhead
+    private int? _maxInFlight;
+
+    /// <summary>
+    /// The --max-in-flight value. Defaults to 90% of the free file descriptors (fanout) or the API's connection
+    /// limit (simple), leaving a margin for anything else the process opens.
+    /// </summary>
+    public int MaxInFlight => _maxInFlight ?? (IsFanOut ? (int)((FdLimit - FdReserved) * 0.9) : MaxConnections);
+
     // --dispatcher batch
     public int BatchSize { get; private set; } = 100;
     public int BatchDelayMs { get; private set; } = 1000;
@@ -67,6 +77,10 @@ public sealed class RunOptions
           --latency-scale <x>      Multiplies every response time, to simulate a slower API (default: 1.0)
           --capacity-factor <x>    Endpoints' real capacity as a fraction of their advertised limit (default: 1.0)
 
+        Options for --limiter {string.Join(" / ", GuardedLimiterNames)}:
+          --max-in-flight <n>      Most calls in flight at once (default: 90% of the free FDs for {FanOutScenarioName},
+                                   the connection limit for {SimpleScenarioName})
+
         Options for --dispatcher {BatchDispatcherName}:
           --batch-size <n>         Units per batch: requests ({SimpleScenarioName}) or elements ({FanOutScenarioName}) (default: 100)
           --batch-delay-ms <n>     Delay between batches in milliseconds (default: 1000)
@@ -80,6 +94,7 @@ public sealed class RunOptions
         string? batchOptionUsed = null;
         string? simpleOptionUsed = null;
         string? fanOutOptionUsed = null;
+        string? guardedOptionUsed = null;
 
         // Declared outside the loop so NextValue() can advance past an option's value.
         int i;
@@ -142,6 +157,10 @@ public sealed class RunOptions
                     fanOutOptionUsed = arg;
                     options.CapacityFactor = NextPositiveDouble();
                     break;
+                case "--max-in-flight":
+                    guardedOptionUsed = arg;
+                    options._maxInFlight = NextInt(minimum: 1);
+                    break;
                 case "--batch-size":
                     batchOptionUsed = arg;
                     options.BatchSize = NextInt(minimum: 1);
@@ -162,6 +181,10 @@ public sealed class RunOptions
         RequireOwner(batchOptionUsed, options.Dispatcher, BatchDispatcherName, "--dispatcher");
         RequireOwner(simpleOptionUsed, options.Scenario, SimpleScenarioName, "--scenario");
         RequireOwner(fanOutOptionUsed, options.Scenario, FanOutScenarioName, "--scenario");
+        if (guardedOptionUsed is not null && !GuardedLimiterNames.Contains(options.Limiter, StringComparer.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"'{guardedOptionUsed}' only applies to '--limiter {string.Join("' or '--limiter ", GuardedLimiterNames)}'.");
+        }
 
         if (options.FdReserved >= options.FdLimit)
         {

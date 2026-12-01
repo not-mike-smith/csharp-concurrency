@@ -6,6 +6,11 @@ var limiters = new Dictionary<string, Func<RunOptions, IRateLimiter>>(StringComp
     ["yeeter"] = _ => new TaskYeeter(),
     ["skilift"] = _ => new SkiLift(TimeSpan.FromSeconds(1)),
     ["tokenbucket"] = _ => new TokenBucketLimiter(),
+    ["guarded"] = o => new GuardedLimiter(o.MaxInFlight),
+    // Bulkheads are sized from the endpoints' rate limits; the simple scenario's endpoints have none, so it gets none.
+    ["guarded-bulkhead"] = o => o.IsFanOut
+        ? new GuardedLimiter(o.MaxInFlight, bulkheads: true, FanOutScenario.Profiles[o.Profile].Sum(p => p.RateLimitPerSecond))
+        : new GuardedLimiter(o.MaxInFlight),
 };
 
 var dispatchers = new Dictionary<string, Func<RunOptions, IDispatcher>>(StringComparer.OrdinalIgnoreCase)
@@ -52,11 +57,11 @@ try
         .Select(unit => unit with { Submissions = unit.Submissions.Select(CountTemperature).ToList() })
         .ToList();
 
-    LogHelper.Log($"Limiter: {rateLimiter.GetType().Name}, dispatcher: {dispatcher}");
+    LogHelper.Log($"Limiter: {rateLimiter}, dispatcher: {dispatcher}");
     LogHelper.Log(scenario.Description);
     LogHelper.Log($"Request log: {LogHelper.LogFilePath}");
     LogHelper.Log($"Event log: {EventLog.FilePath}");
-    EventLog.Write("meta", detail: $"limiter={rateLimiter.GetType().Name}");
+    EventLog.Write("meta", detail: $"limiter={rateLimiter}");
     EventLog.Write("meta", detail: $"dispatcher={dispatcher}");
     EventLog.Write("meta", detail: $"scenario={scenario.Description}");
     var stopwatch = Stopwatch.StartNew();
