@@ -4,7 +4,7 @@ using System.Globalization;
 namespace ConcurrencyLimits;
 
 /// <summary>
-/// The production fan-out: processing one element makes 30 calls to 10 vendor endpoints, and each endpoint has
+/// The real process's fan-out: processing one element makes 30 calls to 10 vendor endpoints, and each endpoint has
 /// an advertised rate limit the vendor won't enforce with 429s. All calls come from one client process with a
 /// limited number of file descriptors. Every element is one unit, so <c>--batch-size</c> counts elements.
 /// <para>
@@ -21,7 +21,7 @@ public sealed class FanOutScenario : IScenario
 
     /// <summary>
     /// The endpoints and how often each element calls them. In both, E1–E3 allow 60/s and E4–E10 are called once
-    /// and allow 10/s. <c>default</c> is production (30 calls per element); <c>grown</c> is the same code after a
+    /// and allow 10/s. <c>default</c> is the real process (30 calls per element); <c>grown</c> is the same code after a
     /// change that adds 5 more calls to the busy endpoints (35 per element).
     /// </summary>
     public static IReadOnlyDictionary<string, IReadOnlyList<EndpointProfile>> Profiles { get; } =

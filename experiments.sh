@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# Shared by every run: production batching is 60 elements, each batch finishing before the next starts.
+# Shared by every run. The refactor tested in integration batched 60 elements, each batch finishing before the next.
 FANOUT="--scenario fanout --elements 600"
 BATCH60="--dispatcher batch --batch-size 60 --batch-wait --batch-delay-ms 0"
 BATCH30="--dispatcher batch --batch-size 30 --batch-wait --batch-delay-ms 0"
@@ -20,14 +20,14 @@ DEGRADED="--capacity-factor 0.7"
 
 # The core runs (A, B, A2, T2 and their guarded counterparts) make the case; the others support it.
 declare -A RUNS=(
-  # --- Today: the production ski-lift ---
-  # Core: production as it ran. Ski-lift, batches of 60, healthy vendor.
+  # --- The refactor's limiter: a ski-lift per endpoint ---
+  # Core: the refactor as tested. Ski-lift, batches of 60, healthy vendor.
   [A]="$FANOUT --limiter skilift $BATCH60"
-  # Core: the incident. Production against the degraded vendor.
+  # Core: the failure seen during integration testing. The refactor against the degraded vendor.
   [B]="$FANOUT --limiter skilift $BATCH60 $DEGRADED"
   # Core: the ski-lift without batching, healthy vendor.
   [A2]="$FANOUT --limiter skilift --dispatcher dumptruck"
-  # Supporting: production against a vendor at 80% capacity, which it survives, barely.
+  # Supporting: the refactor against a vendor at 80% capacity.
   [B8]="$FANOUT --limiter skilift $BATCH60 --capacity-factor 0.8"
   # Supporting: tuning the batch size down to survive the degraded vendor.
   [C]="$FANOUT --limiter skilift $BATCH30 $DEGRADED"
@@ -37,7 +37,7 @@ declare -A RUNS=(
   # --- Rate limiting alone: token buckets, within limits and with cancellation, no connection tracking ---
   # Core: without batching, against the degraded vendor.
   [T2]="$FANOUT --limiter tokenbucket --dispatcher dumptruck $DEGRADED"
-  # Supporting: with production's batching, against the degraded vendor.
+  # Supporting: with the refactor's batching, against the degraded vendor.
   [T]="$FANOUT --limiter tokenbucket $BATCH60 $DEGRADED"
 
   # --- The replacement: in-flight cap + token buckets (+ optional bulkheads) ---

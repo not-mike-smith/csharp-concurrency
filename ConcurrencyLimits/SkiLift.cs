@@ -1,7 +1,8 @@
 namespace ConcurrencyLimits;
 
 /// <summary>
-/// The production rate limiter, reproduced faithfully. Each endpoint has a lift with as many chairs as its
+/// The per-endpoint rate limiter from the refactor that failed integration testing, reproduced faithfully.
+/// Each endpoint has a lift with as many chairs as its
 /// rate limit allows per <c>period</c> (a <see cref="SemaphoreSlim"/>). A request boards a chair, rides for one
 /// period, gets off (freeing the chair), and only then is its call started.
 /// <para>
@@ -22,7 +23,7 @@ public sealed class SkiLift(TimeSpan period) : IRateLimiter
         Func<CancellationToken, Task<TResult>> taskFactory,
         CancellationToken cancellationToken)
     {
-        // Like production, the cancellation token is ignored, both while waiting and for the call itself.
+        // Like the real one, it ignores the cancellation token, both while waiting and for the call itself.
         var task = endpoint.RateLimitPerSecond > 0
             ? RideAsync(LiftFor(endpoint), taskFactory)
             : taskFactory(CancellationToken.None);

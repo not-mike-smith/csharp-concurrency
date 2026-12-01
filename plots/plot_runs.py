@@ -300,7 +300,7 @@ def timeline(runs: list[Run], endpoint: str, out: Path) -> None:
     print(f"Wrote {out}")
 
 
-def summary(runs: list[Run], out: Path) -> None:
+def summary(runs: list[Run], out: Path, limit_check: bool = True) -> None:
     families = {"ski-lift": SERIES[0], "token buckets": SERIES[1], "guarded": SERIES[2]}
 
     def family(run: Run) -> str:
@@ -314,7 +314,9 @@ def summary(runs: list[Run], out: Path) -> None:
         ("Calls refused an FD", [len(r.fd_errors) for r in runs], None, "{:,}"),
         ("Busiest 5 s at worst endpoint ÷ its limit", [r.worst_compliance()[1] for r in runs], ("limit", 1.0), "{:.2f}"),
     ]
-    fig, axes = plt.subplots(len(metrics), 1, figsize=(max(6.0, 0.9 * len(runs) + 2), 10), sharex=True,
+    if not limit_check:
+        metrics = metrics[:-1]
+    fig, axes = plt.subplots(len(metrics), 1, figsize=(max(6.0, 0.9 * len(runs) + 2), 2.5 * len(metrics)), sharex=True,
                              gridspec_kw={"hspace": 0.45})
     fig.patch.set_facecolor(SURFACE)
     x = np.arange(len(runs))
@@ -349,6 +351,8 @@ def main() -> None:
     parser.add_argument("--dir", type=Path, default=DEFAULT_DIR, help=f"where run names are looked up (default: {DEFAULT_DIR})")
     parser.add_argument("--endpoint", default="E1", help="endpoint for the timeline's arrivals panel (default: E1)")
     parser.add_argument("--out", type=Path, help="output PNG (default: <dir>/plots/<figure>-<runs>.png)")
+    parser.add_argument("--no-limit-check", action="store_true",
+                        help="summary only: leave out the panel comparing each run's busiest 5 s with the vendor's limit")
     args = parser.parse_args()
 
     runs = [load(*resolve(arg, args.dir)) for arg in args.runs]
@@ -356,7 +360,7 @@ def main() -> None:
     if args.figure == "timeline":
         timeline(runs, args.endpoint, out)
     else:
-        summary(runs, out)
+        summary(runs, out, limit_check=not args.no_limit_check)
 
 
 if __name__ == "__main__":

@@ -45,7 +45,7 @@ dotnet run -- --count 30
 | `--scenario <name>` | `simple` | Which workload to run: `simple` (described below) or `fanout` (see [The fan-out scenario](#the-fan-out-scenario)). |
 | `--limiter <name>` | `yeeter` | Which `IRateLimiter` to use. See [Built-in implementations](#built-in-implementations). |
 | `--dispatcher <name>` | `dumptruck` | Which `IDispatcher` to use. |
-| `--timeout-ms <n>` | `10000` (simple), `30000` (fanout) | How long a call waits for a response before giving up. A timed-out call returns `ApiResult.Timeout` and frees its connection. The fan-out default is the production timeout; it is longer than the slowest normal response, so only calls to a struggling endpoint time out. |
+| `--timeout-ms <n>` | `10000` (simple), `30000` (fanout) | How long a call waits for a response before giving up. A timed-out call returns `ApiResult.Timeout` and frees its connection. The fan-out default is the real process's timeout; it is longer than the slowest normal response, so only calls to a struggling endpoint time out. |
 | `--log-file <path>` | `logs/run-<timestamp>.log` | Where to write the per-request log. Relative paths are relative to the directory you run from. |
 | `--events-file <path>` | the log file's path with `.events.csv` | Where to write a CSV of events for plotting: one row per call submitted, released, opened, closed or refused an FD, plus endpoint health changes, element outcomes, batches and run settings. Columns: `t_ms,event,endpoint,request,element,value,detail`. Only the fan-out scenario records calls. |
 | `-h`, `--help` | | Print the options and the available limiter and dispatcher names. |
@@ -158,7 +158,7 @@ That's 30 calls per element. Each element is one unit, so `--dispatcher batch --
 
 These thresholds assume the vendor's advertised limits include a safety factor, so a few calls of timing jitter don't hurt. The compliance check in the summary is still strict: one call over the advertised limit counts as a violation.
 
-Response times otherwise follow the same curve as the simple scenario, multiplied by `--latency-scale`. The default timeout is 30 s, the production value, so a healthy call never times out (the curve tops out at 30 s). That matters because there are no retries: with a 10 s timeout about 14% of calls time out, and only about 1% of elements would succeed.
+Response times otherwise follow the same curve as the simple scenario, multiplied by `--latency-scale`. The default timeout is 30 s, the real process's value, so a healthy call never times out (the curve tops out at 30 s). That matters because there are no retries: with a 10 s timeout about 14% of calls time out, and only about 1% of elements would succeed.
 
 **No retries.** An element fails as soon as any of its calls doesn't return `Ok`. Its cancellation token is then cancelled, so a limiter that honours the token can drop the element's calls that it hasn't released yet.
 
@@ -173,14 +173,16 @@ The summary adds:
 
 ## The fan-out experiments
 
-`./experiments.sh` runs 13 named experiments, one after another (about 75 minutes), or just the ones you name: `./experiments.sh A B T2`. Each writes `logs/experiments/<run>.txt` (the summary), `.log` and `.events.csv`. All use 600 elements, the production 30 s timeout, and 1,024 FDs with 100 reserved. The **degraded vendor** has 70% of its advertised capacity, so a client sending at the advertised limit takes it down.
+For a write-up of these results for readers new to the project, with figures, see [docs/fanout-results.md](docs/fanout-results.md).
+
+`./experiments.sh` runs 13 named experiments, one after another (about 75 minutes), or just the ones you name: `./experiments.sh A B T2`. Each writes `logs/experiments/<run>.txt` (the summary), `.log` and `.events.csv`. All use 600 elements, the real process's 30 s timeout, and 1,024 FDs with 100 reserved. The **degraded vendor** has 70% of its advertised capacity, so a client sending at the advertised limit takes it down.
 
 | Run | Limiter | Batching | Vendor | Peak FDs | Calls refused an FD | Elements complete | Complete elements/s | Busiest 5 s ÷ limit |
 |---|---|---|---|---|---|---|---|---|
-| **A** | ski-lift | 60, waiting | healthy | 764 | 0 | 535 | 1.45 | **1.03** |
-| **B** | ski-lift | 60, waiting | degraded | **1,024** | **1,166** | 54 | 0.14 | **1.02** |
-| **A2** | ski-lift | none | healthy | **1,024** | **1,762** | 253 | 2.32 | **1.02** |
-| B8 | ski-lift | 60, waiting | 80% capacity | **1,024** | **15** | 142 | 0.37 | **1.02** |
+| **A** | ski-lift | 60, waiting | healthy | 764 | 0 | 535 | 1.45 | 1.03 |
+| **B** | ski-lift | 60, waiting | degraded | **1,024** | **1,166** | 54 | 0.14 | 1.02 |
+| **A2** | ski-lift | none | healthy | **1,024** | **1,762** | 253 | 2.32 | 1.02 |
+| B8 | ski-lift | 60, waiting | 80% capacity | **1,024** | **15** | 142 | 0.37 | 1.02 |
 | C | ski-lift | 30, waiting | degraded | 581 | 0 | 109 | 0.16 | 0.80 |
 | D | ski-lift | 30, waiting, 35 calls/element | degraded | 609 | 0 | 81 | 0.12 | 1.00 |
 | **T2** | token buckets | none | degraded | **1,024** | **1,757** | 6 | 0.07 | 0.92 |
@@ -195,23 +197,22 @@ The calls' latencies are random, so exact numbers change from run to run; the pa
 
 ### What the runs show
 
-**The ski-lift fails in three ways.**
+**The ski-lift fails in two ways.**
 
-- **It runs at exactly the vendor's limit, so jitter puts it over.** The ski-lift never lets more than 60 calls leave per second, but calls reach the vendor a few milliseconds apart, so a second's window can catch the end of one wave and the start of the next. Every ski-lift run with batches of 60 or no batching went over the vendor's limit (A, B, A2, B8), with up to 71 calls in a second at a 60/s endpoint. Real network jitter is far larger. Token buckets with 10% headroom never went over.
-- **It doesn't track connections.** It limits how many calls *start* each second, but the number *open* is that rate times how long calls take. Without batching (A2) that runs out of FDs even with a healthy vendor. Against a degraded vendor (B), calls hang for the full 30 s timeout and the process runs out at every batch. This reproduces the incident: it doesn't fail at once, only seconds into each batch, once the busy endpoints go down.
+- **It doesn't track connections.** It limits how many calls *start* each second, but the number *open* is that rate times how long calls take. Without batching (A2) that runs out of FDs even with a healthy vendor. Against a degraded vendor (B), calls hang for the full 30 s timeout and the process runs out at every batch. This reproduces the failure seen during integration testing, which also happened with batching on: it doesn't fail at once, only seconds into each batch, once the busy endpoints go down.
 - **It adds a second to every call and can't be cancelled.** Calls queued for an element that has already failed are still sent.
 
-**Batch size only protects by accident.** Batches of 60 that each finish before the next are what kept production's FDs in check (A). That holds only while the vendor is healthy: a vendor at 80% capacity tips it over (B8). Smaller batches (C, D) keep FDs low, but they work by limiting throughput, and adding calls per element (D) takes the vendor down again.
+**Batch size only protects by accident.** With a healthy vendor, batches of 60 that each finish before the next keep the ski-lift's FDs in check (A). That holds only while the vendor has the capacity it advertises: a vendor at 80% capacity tips it over (B8). Smaller batches (C, D) keep FDs low, but they work by limiting throughput, and adding calls per element (D) takes the vendor down again.
 
 **Rate limiting alone isn't enough.** Token buckets stay within the vendor's limits and drop queued calls when their element fails. Without batching, against the degraded vendor (T2), they still run out of FDs.
 
-**Capping calls in flight is enough to protect the process.** The guarded limiter never ran out of FDs in any run, including no batching against the degraded vendor (F7, which peaked at exactly its cap plus the reserved FDs: 831 + 100 = 931). It also respects the vendor's limits everywhere. With the cap in place, batching is no longer needed for safety, and without it (F) the process finishes **3.2× faster than production (A)**: 4.67 complete elements per second against 1.45, at a peak of 871 FDs.
+**Capping calls in flight is enough to protect the process.** The guarded limiter never ran out of FDs in any run, including no batching against the degraded vendor (F7, which peaked at exactly its cap plus the reserved FDs: 831 + 100 = 931). It also stays within the vendor's limits in every run. With the cap in place, batching is no longer needed for safety, and without it (F) the process finishes **3.2× faster than the ski-lift with batches of 60 (A)**: 4.67 complete elements per second against 1.45, at a peak of 871 FDs.
 
 ### What it doesn't fix
 
 - **A vendor whose real capacity is below what it advertises still fails elements.** With no retries, any call to a Down endpoint fails its element. The guarded limiter keeps the process alive (E7, F7), but completes about as few elements as the ski-lift (B). Only sending below the vendor's real capacity helps, which means either knowing it or adapting to it, for example by backing off when latency or timeouts rise.
 - **Bulkheads didn't help here** (F7B), because every endpoint was degraded. They matter when only some endpoints struggle.
-- **The simulation doesn't model what running out of FDs does to the rest of the process.** In production it also breaks anything else that opens a file or socket, so the guarded runs' advantage in B's conditions is larger than these numbers show.
+- **The simulation doesn't model what running out of FDs does to the rest of the process.** In a real Lambda it also breaks anything else that opens a file or socket, so the guarded runs' advantage in B's conditions is larger than these numbers show.
 
 ## Plotting runs
 
@@ -262,7 +263,7 @@ A **work unit** (`WorkUnit`) groups submissions that belong together, such as al
 | Name | Kind | What it does |
 |---|---|---|
 | `yeeter` | rate limiter (`TaskYeeter`) | Starts every request immediately and always reports Cool. A zero point: no limiting at all. |
-| `skilift` | rate limiter (`SkiLift`) | The production limiter. Per endpoint, a `SemaphoreSlim` with one "chair" per request its limit allows per second. A request takes a chair, waits 1 s, frees the chair, and only then starts its call. Never over the limit in any second, but every call waits at least 1 s, calls in flight aren't tracked, and cancellation is ignored. Endpoints without a limit skip it. |
+| `skilift` | rate limiter (`SkiLift`) | The rate limiter from the refactor that failed integration testing. Per endpoint, a `SemaphoreSlim` with one "chair" per request its limit allows per second. A request takes a chair, waits 1 s, frees the chair, and only then starts its call. Never over the limit in any second, but every call waits at least 1 s, calls in flight aren't tracked, and cancellation is ignored. Endpoints without a limit skip it. |
 | `tokenbucket` | rate limiter (`TokenBucketLimiter`) | A queueing `TokenBucketRateLimiter` per endpoint (from `System.Threading.RateLimiting`), with a burst of a tenth of the limit and a refill rate of the limit minus the burst, so never over the limit in any second. Drops queued requests when their token is cancelled. Doesn't track calls in flight. Reports Warm when a request had to queue. |
 | `guarded` | rate limiter (`GuardedLimiter`) | The proposed replacement for the ski-lift. A `ConcurrencyLimiter` caps calls in flight across all endpoints (`--max-in-flight`, default 90% of the free FDs), held until each call finishes; then each endpoint's token bucket, as in `tokenbucket`. The slot is taken before the token, so freed slots can't release a burst past the vendor's limit. Every wait honours cancellation. Reports Warm when requests are queued or under 20% of slots are free. |
 | `guarded-bulkhead` | rate limiter (`GuardedLimiter`) | `guarded` plus a `ConcurrencyLimiter` per endpoint holding its share of the cap, in proportion to its rate limit, so one struggling endpoint can't hold every slot. |
@@ -475,7 +476,7 @@ To make an option valid only with your implementation, follow the pattern the `-
 | `ConcurrencyLimits/RunOptions.cs` | Command-line parsing and help text. |
 | `ConcurrencyLimits/IRateLimiter.cs` | The rate limiter interface. |
 | `ConcurrencyLimits/TaskYeeter.cs` | The no-op rate limiter. |
-| `ConcurrencyLimits/SkiLift.cs` | The production "ski-lift" rate limiter. |
+| `ConcurrencyLimits/SkiLift.cs` | The per-endpoint "ski-lift" rate limiter from the refactor that failed integration testing. |
 | `ConcurrencyLimits/TokenBucketLimiter.cs` | Token buckets per endpoint, and `RateLimitRejectedException`. |
 | `ConcurrencyLimits/GuardedLimiter.cs` | The in-flight cap + token buckets (+ optional bulkheads) replacement. |
 | `ConcurrencyLimits/Dispatchers.cs` | The dispatcher interface, `Submission`, `WorkUnit`, `Dumptruck` and `BatchDispatcher`. |
