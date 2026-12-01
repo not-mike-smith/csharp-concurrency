@@ -483,3 +483,6 @@ $RECYCLE.BIN/
 
 # Request logs written by runs (default: ./logs relative to where you run from)
 logs/
+
+# Python virtual environment for plots/ (see plots/requirements.txt)
+.venv/

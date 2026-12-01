@@ -165,6 +165,29 @@ The summary adds:
 - **A results table per endpoint**, like the simple scenario's.
 - **Vendor limits: RESPECTED or VIOLATED.** The vendor's rule, as we understand it, is no more than 5 s worth of requests in any 5 s. Any endpoint over it fails the run, whether or not it went down.
 
+## Plotting runs
+
+`plots/plot_runs.py` draws figures from the event CSVs that fan-out runs write (see `--events-file`). It needs Python 3 and matplotlib; set it up once from the repository root:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r plots/requirements.txt
+```
+
+Then, after `./experiments.sh`:
+
+```bash
+# One column per run: FDs in use, calls per second arriving at an endpoint, every endpoint's health,
+# and elements completed and failed over time.
+.venv/bin/python plots/plot_runs.py timeline A B T2
+
+# One bar per run for the headline numbers: complete elements/s, peak FDs, calls refused an FD,
+# and the worst endpoint's busiest 5 s against its limit.
+.venv/bin/python plots/plot_runs.py summary A B A2 T2 E F E7 F7
+```
+
+Run names are looked up in `logs/experiments/`; a path to any `.events.csv` works too. Figures are written to `logs/experiments/plots/` unless you pass `--out`. `--endpoint E4` changes which endpoint the timeline's arrivals panel shows.
+
 ## How a run fits together
 
 ```
@@ -412,3 +435,6 @@ To make an option valid only with your implementation, follow the pattern the `-
 | `ConcurrencyLimits/DegradingHealthModel.cs` | The health model: Strained (slower, some 5xx) while more than 10% over capacity within a second; Down (calls hang until the client times out) once more than 20% over across 5 s, until 15 s pass without that. |
 | `ConcurrencyLimits/FakeClientHost.cs` | The calling machine (a Lambda): every open call holds a file descriptor, and running out throws `SocketException`. |
 | `ConcurrencyLimits/LogHelper.cs` | Console and log-file output. |
+| `ConcurrencyLimits/EventLog.cs` | The CSV of events for plotting. |
+| `experiments.sh` | Runs the named fan-out experiments. |
+| `plots/plot_runs.py` | Timeline and summary figures from runs' event CSVs. |
