@@ -212,7 +212,8 @@ def plot_fds(ax, run: Run, ymax: float) -> None:
         verdict, colour = f"Out of FDs: {len(run.fd_errors):,} calls refused", CRITICAL
     else:
         verdict, colour = f"Never ran out (peak {run.peak_fds():.0f})", TEXT
-    ax.text(0.01, 0.9, verdict, transform=ax.transAxes, color=colour, fontsize=9, fontweight="bold", va="top")
+    ax.text(0.01, 0.9, verdict, transform=ax.transAxes, color=colour, fontsize=9, fontweight="bold", va="top",
+            bbox={"facecolor": SURFACE, "edgecolor": "none", "alpha": 0.9, "pad": 2}, zorder=5)
     ax.set_ylim(0, ymax)
 
 
@@ -325,7 +326,8 @@ def summary(runs: list[Run], out: Path) -> None:
         if reference:
             label, y = reference
             ax.axhline(y, color=CRITICAL, linewidth=1, linestyle="--")
-            ax.text(len(runs) - 0.5, y, f"{label} ", color=TEXT_2, fontsize=8, ha="right", va="bottom")
+            # Outside the bars' area, so it never collides with a value label.
+            ax.text(len(runs) - 0.45, y, f" {label}", color=TEXT_2, fontsize=8, ha="left", va="center", clip_on=False)
         top = max(max(values, default=0), reference[1] if reference else 0)
         ax.set_ylim(0, top * 1.2 if top else 1)
         ax.set_title(title, color=TEXT, fontsize=10, loc="left")
