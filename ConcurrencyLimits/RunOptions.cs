@@ -1,33 +1,88 @@
+using System.Globalization;
+
 namespace ConcurrencyLimits;
 
 public sealed class RunOptions
 {
     public const string BatchDispatcherName = "batch";
+    public static readonly IReadOnlyList<string> GuardedLimiterNames = ["guarded", "guarded-bulkhead"];
+    public const string SimpleScenarioName = "simple";
+    public const string FanOutScenarioName = "fanout";
+    public static readonly IReadOnlyList<string> ScenarioNames = [SimpleScenarioName, FanOutScenarioName];
 
     public bool ShowHelp { get; private set; }
+    public string Scenario { get; private set; } = SimpleScenarioName;
     public string Limiter { get; private set; } = "yeeter";
     public string Dispatcher { get; private set; } = "dumptruck";
+    private int? _timeoutMs;
+
+    /// <summary>The --timeout-ms value, or the chosen scenario's default if it wasn't given.</summary>
+    public int TimeoutMs => _timeoutMs ?? (int)(IsFanOut ? FakeClientHost.DefaultTimeout : FakeApiService.DefaultTimeout).TotalMilliseconds;
+
+    public bool IsFanOut => Scenario.Equals(FanOutScenarioName, StringComparison.OrdinalIgnoreCase);
+    public string LogFile { get; private set; } = Path.Combine("logs", $"run-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+    private string? _eventsFile;
+
+    /// <summary>The --events-file value, or the log file's path with a <c>.events.csv</c> extension.</summary>
+    public string EventsFile => _eventsFile ?? Path.ChangeExtension(LogFile, ".events.csv");
+
+    // --scenario simple
     public int Count { get; private set; } = 1000;
+    public int MaxConnections { get; private set; } = FakeApiService.DefaultMaxNumberConnections;
+
+    // --scenario fanout
+    public int Elements { get; private set; } = 600;
+    public string Profile { get; private set; } = FanOutScenario.DefaultProfileName;
+    public int FdLimit { get; private set; } = FakeClientHost.DefaultFdLimit;
+    public int FdReserved { get; private set; } = FakeClientHost.DefaultFdReserved;
+    public double LatencyScale { get; private set; } = 1.0;
+    public double CapacityFactor { get; private set; } = 1.0;
+
+    // --limiter guarded / guarded-bulkhead
+    private int? _maxInFlight;
+
+    /// <summary>
+    /// The --max-in-flight value. Defaults to 90% of the free file descriptors (fanout) or the API's connection
+    /// limit (simple), leaving a margin for anything else the process opens.
+    /// </summary>
+    public int MaxInFlight => _maxInFlight ?? (IsFanOut ? (int)((FdLimit - FdReserved) * 0.9) : MaxConnections);
+
+    // --dispatcher batch
     public int BatchSize { get; private set; } = 100;
     public int BatchDelayMs { get; private set; } = 1000;
     public bool BatchWait { get; private set; }
-    public int MaxConnections { get; private set; } = FakeApiService.DefaultMaxNumberConnections;
-    public int TimeoutMs { get; private set; } = (int)FakeApiService.DefaultTimeout.TotalMilliseconds;
-    public string LogFile { get; private set; } = Path.Combine("logs", $"run-{DateTime.Now:yyyyMMdd-HHmmss}.log");
 
     public static string Usage(IEnumerable<string> limiterNames, IEnumerable<string> dispatcherNames) => $"""
         Usage: dotnet run --project ConcurrencyLimits -- [options]
 
+          --scenario <name>        Workload to run: {string.Join(", ", ScenarioNames)} (default: {SimpleScenarioName})
           --limiter <name>         Rate limiter to use: {string.Join(", ", limiterNames)} (default: yeeter)
           --dispatcher <name>      How requests are submitted: {string.Join(", ", dispatcherNames)} (default: dumptruck)
-          --count <n>              Requests to send per method; total is 2n (default: 1000)
-          --max-connections <n>    Connection limit of the fake API (default: {FakeApiService.DefaultMaxNumberConnections})
-          --timeout-ms <n>         How long a call waits for a response before timing out (default: {FakeApiService.DefaultTimeout.TotalMilliseconds})
+          --timeout-ms <n>         How long a call waits for a response before timing out
+                                   (default: {FakeApiService.DefaultTimeout.TotalMilliseconds} for {SimpleScenarioName}, {FakeClientHost.DefaultTimeout.TotalMilliseconds} for {FanOutScenarioName})
           --log-file <path>        Where to write the per-request log (default: logs/run-<timestamp>.log)
+          --events-file <path>     Where to write the CSV of events for plotting (default: the log file's path
+                                   with a .events.csv extension)
           -h, --help               Show this help
 
+        Options for --scenario {SimpleScenarioName} (two methods on one API with a connection limit):
+          --count <n>              Requests to send per method; total is 2n (default: 1000)
+          --max-connections <n>    Connection limit of the fake API (default: {FakeApiService.DefaultMaxNumberConnections})
+
+        Options for --scenario {FanOutScenarioName} (each element makes 30 calls to 10 rate-limited endpoints):
+          --elements <n>           Elements to process (default: 600)
+          --profile <name>         Endpoints and calls per element: {string.Join(", ", FanOutScenario.Profiles.Keys)} (default: {FanOutScenario.DefaultProfileName})
+          --fd-limit <n>           File descriptors the client process may open (default: {FakeClientHost.DefaultFdLimit})
+          --fd-reserved <n>        File descriptors already used by the platform (default: {FakeClientHost.DefaultFdReserved})
+          --latency-scale <x>      Multiplies every response time, to simulate a slower API (default: 1.0)
+          --capacity-factor <x>    Endpoints' real capacity as a fraction of their advertised limit (default: 1.0)
+
+        Options for --limiter {string.Join(" / ", GuardedLimiterNames)}:
+          --max-in-flight <n>      Most calls in flight at once (default: 90% of the free FDs for {FanOutScenarioName},
+                                   the connection limit for {SimpleScenarioName})
+
         Options for --dispatcher {BatchDispatcherName}:
-          --batch-size <n>         Requests per batch (default: 100)
+          --batch-size <n>         Units per batch: requests ({SimpleScenarioName}) or elements ({FanOutScenarioName}) (default: 100)
           --batch-delay-ms <n>     Delay between batches in milliseconds (default: 1000)
           --batch-wait             Wait for every call in a batch to finish before the delay (default: off)
         """;
@@ -37,6 +92,9 @@ public sealed class RunOptions
     {
         var options = new RunOptions();
         string? batchOptionUsed = null;
+        string? simpleOptionUsed = null;
+        string? fanOutOptionUsed = null;
+        string? guardedOptionUsed = null;
 
         // Declared outside the loop so NextValue() can advance past an option's value.
         int i;
@@ -49,23 +107,59 @@ public sealed class RunOptions
                 case "--help":
                     options.ShowHelp = true;
                     break;
+                case "--scenario":
+                    options.Scenario = NextName(ScenarioNames, "scenario");
+                    break;
                 case "--limiter":
                     options.Limiter = NextName(limiterNames, "limiter");
                     break;
                 case "--dispatcher":
                     options.Dispatcher = NextName(dispatcherNames, "dispatcher");
                     break;
-                case "--count":
-                    options.Count = NextInt(minimum: 1);
-                    break;
-                case "--max-connections":
-                    options.MaxConnections = NextInt(minimum: 1);
-                    break;
                 case "--timeout-ms":
-                    options.TimeoutMs = NextInt(minimum: 1);
+                    options._timeoutMs = NextInt(minimum: 1);
                     break;
                 case "--log-file":
                     options.LogFile = NextValue();
+                    break;
+                case "--events-file":
+                    options._eventsFile = NextValue();
+                    break;
+                case "--count":
+                    simpleOptionUsed = arg;
+                    options.Count = NextInt(minimum: 1);
+                    break;
+                case "--max-connections":
+                    simpleOptionUsed = arg;
+                    options.MaxConnections = NextInt(minimum: 1);
+                    break;
+                case "--elements":
+                    fanOutOptionUsed = arg;
+                    options.Elements = NextInt(minimum: 1);
+                    break;
+                case "--profile":
+                    fanOutOptionUsed = arg;
+                    options.Profile = NextName(FanOutScenario.Profiles.Keys.ToList(), "profile");
+                    break;
+                case "--fd-limit":
+                    fanOutOptionUsed = arg;
+                    options.FdLimit = NextInt(minimum: 1);
+                    break;
+                case "--fd-reserved":
+                    fanOutOptionUsed = arg;
+                    options.FdReserved = NextInt(minimum: 0);
+                    break;
+                case "--latency-scale":
+                    fanOutOptionUsed = arg;
+                    options.LatencyScale = NextPositiveDouble();
+                    break;
+                case "--capacity-factor":
+                    fanOutOptionUsed = arg;
+                    options.CapacityFactor = NextPositiveDouble();
+                    break;
+                case "--max-in-flight":
+                    guardedOptionUsed = arg;
+                    options._maxInFlight = NextInt(minimum: 1);
                     break;
                 case "--batch-size":
                     batchOptionUsed = arg;
@@ -84,12 +178,29 @@ public sealed class RunOptions
             }
         }
 
-        if (batchOptionUsed is not null && !options.Dispatcher.Equals(BatchDispatcherName, StringComparison.OrdinalIgnoreCase))
+        RequireOwner(batchOptionUsed, options.Dispatcher, BatchDispatcherName, "--dispatcher");
+        RequireOwner(simpleOptionUsed, options.Scenario, SimpleScenarioName, "--scenario");
+        RequireOwner(fanOutOptionUsed, options.Scenario, FanOutScenarioName, "--scenario");
+        if (guardedOptionUsed is not null && !GuardedLimiterNames.Contains(options.Limiter, StringComparer.OrdinalIgnoreCase))
         {
-            throw new ArgumentException($"'{batchOptionUsed}' only applies to '--dispatcher {BatchDispatcherName}'.");
+            throw new ArgumentException($"'{guardedOptionUsed}' only applies to '--limiter {string.Join("' or '--limiter ", GuardedLimiterNames)}'.");
+        }
+
+        if (options.FdReserved >= options.FdLimit)
+        {
+            throw new ArgumentException($"'--fd-reserved' ({options.FdReserved}) must be less than '--fd-limit' ({options.FdLimit}).");
         }
 
         return options;
+
+        // An option that only applies to one scenario or dispatcher is rejected if a different one was chosen.
+        static void RequireOwner(string? optionUsed, string chosen, string owner, string ownerOption)
+        {
+            if (optionUsed is not null && !chosen.Equals(owner, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException($"'{optionUsed}' only applies to '{ownerOption} {owner}'.");
+            }
+        }
 
         string NextValue()
         {
@@ -117,6 +228,18 @@ public sealed class RunOptions
             if (!int.TryParse(value, out var number) || number < minimum)
             {
                 throw new ArgumentException($"'{name}' must be an integer >= {minimum}, got '{value}'.");
+            }
+            return number;
+        }
+
+        double NextPositiveDouble()
+        {
+            var name = args[i];
+            var value = NextValue();
+            if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
+                || !double.IsFinite(number) || number <= 0)
+            {
+                throw new ArgumentException($"'{name}' must be a number > 0, got '{value}'.");
             }
             return number;
         }

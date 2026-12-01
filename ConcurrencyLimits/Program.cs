@@ -4,6 +4,13 @@ using ConcurrencyLimits;
 var limiters = new Dictionary<string, Func<RunOptions, IRateLimiter>>(StringComparer.OrdinalIgnoreCase)
 {
     ["yeeter"] = _ => new TaskYeeter(),
+    ["skilift"] = _ => new SkiLift(TimeSpan.FromSeconds(1)),
+    ["tokenbucket"] = _ => new TokenBucketLimiter(),
+    ["guarded"] = o => new GuardedLimiter(o.MaxInFlight),
+    // Bulkheads are sized from the endpoints' rate limits; the simple scenario's endpoints have none, so it gets none.
+    ["guarded-bulkhead"] = o => o.IsFanOut
+        ? new GuardedLimiter(o.MaxInFlight, bulkheads: true, FanOutScenario.Profiles[o.Profile].Sum(p => p.RateLimitPerSecond))
+        : new GuardedLimiter(o.MaxInFlight),
 };
 
 var dispatchers = new Dictionary<string, Func<RunOptions, IDispatcher>>(StringComparer.OrdinalIgnoreCase)
@@ -31,58 +38,54 @@ if (options.ShowHelp)
 }
 
 LogHelper.OpenLogFile(options.LogFile);
+EventLog.Open(options.EventsFile);
 try
 {
-    var apiService = new FakeApiService(options.MaxConnections, TimeSpan.FromMilliseconds(options.TimeoutMs));
+    IScenario scenario = options.IsFanOut
+        ? new FanOutScenario(options)
+        : new SimpleScenario(options);
     var rateLimiter = limiters[options.Limiter](options);
     var dispatcher = dispatchers[options.Dispatcher](options);
-    // One slot per request; a slot stays null until the dispatcher submits that request.
-    var method1Tasks = new Task<Method1Response>?[options.Count];
-    var method2Tasks = new Task<Method2Response>?[options.Count];
     var temperatureCounts = new Dictionary<SystemTemperature, int>();
 
+    // Cancelled only if the whole run is abandoned; nothing does that yet.
+    using var runCancellation = new CancellationTokenSource();
+
     // Nothing starts here: each submission only goes to the rate limiter when the dispatcher invokes it.
-    var submissions = new List<Func<Submission>>();
-    for (var i = 0; i < options.Count; i++)
-    {
-        var index = i;
+    // Every submission is wrapped so the temperature it reports is counted, whatever the scenario.
+    var units = scenario.BuildUnits(rateLimiter, runCancellation.Token)
+        .Select(unit => unit with { Submissions = unit.Submissions.Select(CountTemperature).ToList() })
+        .ToList();
 
-        var request1 = new Method1Request();
-        submissions.Add(() => Submit(() => apiService.Method1(request1), method1Tasks, index));
-
-        var request2 = new Method2Request();
-        submissions.Add(() => Submit(() => apiService.Method2(request2), method2Tasks, index));
-    }
-
-    LogHelper.Log($"Limiter: {rateLimiter.GetType().Name}, dispatcher: {dispatcher}");
-    LogHelper.Log($"Requests: {options.Count} x 2 methods, max connections: {apiService.MaxNumberConnections}, timeout: {apiService.Timeout.TotalMilliseconds}ms");
+    LogHelper.Log($"Limiter: {rateLimiter}, dispatcher: {dispatcher}");
+    LogHelper.Log(scenario.Description);
     LogHelper.Log($"Request log: {LogHelper.LogFilePath}");
+    LogHelper.Log($"Event log: {EventLog.FilePath}");
+    EventLog.Write("meta", detail: $"limiter={rateLimiter}");
+    EventLog.Write("meta", detail: $"dispatcher={dispatcher}");
+    EventLog.Write("meta", detail: $"scenario={scenario.Description}");
     var stopwatch = Stopwatch.StartNew();
 
-    await dispatcher.DispatchAsync(submissions);
+    await dispatcher.DispatchAsync(units);
 
     LogHelper.Log($"All requests submitted after {stopwatch.Elapsed.TotalSeconds:F2}s, waiting for them to finish...");
 
-    var method1Outcome = await TallyOutcomes(method1Tasks, response => response.Result);
-    var method2Outcome = await TallyOutcomes(method2Tasks, response => response.Result);
+    await scenario.WaitForCompletionAsync();
     stopwatch.Stop();
 
     LogHelper.Log($"Finished in {stopwatch.Elapsed.TotalSeconds:F2}s");
-    LogHelper.Log($"Peak concurrent calls: {apiService.PeakConcurrentCalls} / {apiService.MaxNumberConnections}");
     LogHelper.Log($"Temperatures: {string.Join(", ", Enum.GetValues<SystemTemperature>().Select(t => $"{t}={temperatureCounts.GetValueOrDefault(t)}"))}");
-    method1Outcome.Print("Method1");
-    method2Outcome.Print("Method2");
+    scenario.PrintSummary();
     return 0;
 
-    // Dispatchers invoke submissions one at a time, so these array/Dictionary updates never run concurrently.
-    // Submitting the same request again (a retry) replaces its earlier attempt, so only the last attempt is tallied.
-    Submission Submit<TResponse>(Func<Task<TResponse>> taskFactory, Task<TResponse>?[] tasks, int index)
+    // Dispatchers invoke submissions one at a time, so this Dictionary update never runs concurrently.
+    // A retry counts as another answer, so the total can exceed the number of requests.
+    Func<Submission> CountTemperature(Func<Submission> submit) => () =>
     {
-        var result = rateLimiter.ApplyRateLimit(taskFactory);
-        tasks[index] = result.Task;
-        temperatureCounts[result.Temperature] = temperatureCounts.GetValueOrDefault(result.Temperature) + 1;
-        return new Submission(result.Task, result.Temperature);
-    }
+        var submission = submit();
+        temperatureCounts[submission.Temperature] = temperatureCounts.GetValueOrDefault(submission.Temperature) + 1;
+        return submission;
+    };
 }
 catch (Exception ex)
 {
@@ -94,48 +97,5 @@ catch (Exception ex)
 finally
 {
     LogHelper.CloseLogFile();
-}
-
-// Await each task individually so every exception is observed, not just the first one Task.WhenAll would throw.
-static async Task<Outcome> TallyOutcomes<TResponse>(IEnumerable<Task<TResponse>?> tasks, Func<TResponse, ApiResult> getResult)
-{
-    var outcome = new Outcome();
-    foreach (var task in tasks)
-    {
-        if (task is null)
-        {
-            outcome.NeverSubmitted++;
-            continue;
-        }
-
-        try
-        {
-            var result = getResult(await task);
-            outcome.Results[result] = outcome.Results.GetValueOrDefault(result) + 1;
-        }
-        catch (Exception ex)
-        {
-            var key = $"{ex.GetType().Name}: {ex.Message}";
-            outcome.Exceptions[key] = outcome.Exceptions.GetValueOrDefault(key) + 1;
-        }
-    }
-    return outcome;
-}
-
-class Outcome
-{
-    public Dictionary<ApiResult, int> Results { get; } = new();
-    public Dictionary<string, int> Exceptions { get; } = new();
-    public int NeverSubmitted { get; set; }
-
-    public void Print(string name)
-    {
-        var results = Enum.GetValues<ApiResult>().Select(r => $"{r}={Results.GetValueOrDefault(r)}");
-        var neverSubmitted = NeverSubmitted > 0 ? $", NEVER SUBMITTED={NeverSubmitted}" : "";
-        LogHelper.Log($"{name}: {string.Join(", ", results)}, threw={Exceptions.Values.Sum()}{neverSubmitted}");
-        foreach (var (exception, count) in Exceptions.OrderByDescending(e => e.Value))
-        {
-            LogHelper.Log($"    {count} x {exception}");
-        }
-    }
+    EventLog.Close();
 }
