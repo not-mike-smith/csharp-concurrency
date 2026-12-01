@@ -70,6 +70,7 @@ public sealed class FakeEndpoint
                 var t = _healthModel.Transitions[i];
                 var cause = t.Load is { } l ? $"load {l}" : "recovered";
                 LogHelper.LogToFile($"{Profile.Name} is now {t.To} at {t.At.TotalSeconds:F2}s ({cause})");
+                WriteHealthEvent(t);
             }
         }
 
@@ -90,6 +91,26 @@ public sealed class FakeEndpoint
             }
         }
     }
+
+    /// <summary>
+    /// Writes a health change that has happened but that no call has arrived to record (such as a recovery after
+    /// the last call), so the event log shows it. Call once, at the end of a run.
+    /// </summary>
+    public void WritePendingHealthEvent()
+    {
+        lock (_lock)
+        {
+            if (_healthModel.PendingTransition(Now()) is { } pending)
+            {
+                WriteHealthEvent(pending);
+            }
+        }
+    }
+
+    // Dated when the change happened, which for a recovery can be before a call arrived to notice it.
+    private void WriteHealthEvent(HealthTransition transition) =>
+        EventLog.Write("health", Profile.Name, detail: transition.To.ToString(),
+            timestamp: _createdAt + (long)(transition.At.TotalSeconds * Stopwatch.Frequency));
 
     /// <summary>The most calls that arrived within any period of length <paramref name="window"/>.</summary>
     public int MaxArrivalsInWindow(TimeSpan window)

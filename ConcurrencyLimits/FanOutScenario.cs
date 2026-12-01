@@ -17,16 +17,30 @@ public sealed class FanOutScenario : IScenario
     /// <summary>The vendor's rule as we understand it: no more than 5 s worth of requests within any 5 s.</summary>
     public static readonly TimeSpan ComplianceWindow = TimeSpan.FromSeconds(5);
 
-    /// <summary>E1–E3 are called several times per element and allow 60/s; E4–E10 are called once and allow 10/s.</summary>
-    public static IReadOnlyList<EndpointProfile> DefaultProfiles { get; } =
+    public const string DefaultProfileName = "default";
+
+    /// <summary>
+    /// The endpoints and how often each element calls them. In both, E1–E3 allow 60/s and E4–E10 are called once
+    /// and allow 10/s. <c>default</c> is production (30 calls per element); <c>grown</c> is the same code after a
+    /// change that adds 5 more calls to the busy endpoints (35 per element).
+    /// </summary>
+    public static IReadOnlyDictionary<string, IReadOnlyList<EndpointProfile>> Profiles { get; } =
+        new Dictionary<string, IReadOnlyList<EndpointProfile>>(StringComparer.OrdinalIgnoreCase)
+        {
+            [DefaultProfileName] = Profile(8, 8, 7),
+            ["grown"] = Profile(10, 9, 9),
+        };
+
+    private static IReadOnlyList<EndpointProfile> Profile(int e1, int e2, int e3) =>
     [
-        new("E1") { CallsPerElement = 8, RateLimitPerSecond = 60 },
-        new("E2") { CallsPerElement = 8, RateLimitPerSecond = 60 },
-        new("E3") { CallsPerElement = 7, RateLimitPerSecond = 60 },
+        new("E1") { CallsPerElement = e1, RateLimitPerSecond = 60 },
+        new("E2") { CallsPerElement = e2, RateLimitPerSecond = 60 },
+        new("E3") { CallsPerElement = e3, RateLimitPerSecond = 60 },
         .. Enumerable.Range(4, 7).Select(i => new EndpointProfile($"E{i}") { CallsPerElement = 1, RateLimitPerSecond = 10 }),
     ];
 
     private readonly int _elementCount;
+    private readonly string _profileName;
     private readonly double _latencyScale;
     private readonly double _capacityFactor;
     private readonly FakeClientHost _host;
@@ -44,23 +58,35 @@ public sealed class FanOutScenario : IScenario
     public FanOutScenario(RunOptions options)
     {
         _elementCount = options.Elements;
+        _profileName = options.Profile;
+        var profiles = Profiles[options.Profile];
         _latencyScale = options.LatencyScale;
         _capacityFactor = options.CapacityFactor;
         _host = new FakeClientHost(options.FdLimit, options.FdReserved, TimeSpan.FromMilliseconds(options.TimeoutMs));
-        _endpoints = DefaultProfiles
+        _endpoints = profiles
             .Select(p => p with { CapacityFactor = options.CapacityFactor })
             .Select(p => new EndpointRun(new FakeEndpoint(p, new DegradingHealthModel(options.LatencyScale)), _elementCount))
             .ToArray();
-        _callsPerElement = DefaultProfiles.Sum(p => p.CallsPerElement);
+        _callsPerElement = profiles.Sum(p => p.CallsPerElement);
     }
 
     public string Description =>
-        $"Fan-out: {_elementCount} elements x {_callsPerElement} calls to {_endpoints.Length} endpoints, " +
+        $"Fan-out ({_profileName}): {_elementCount} elements x {_callsPerElement} calls to {_endpoints.Length} endpoints, " +
         $"FDs: {_host.FdLimit} ({_host.FdReserved} reserved), timeout: {_host.Timeout.TotalMilliseconds}ms, " +
         $"latency x{_latencyScale.ToString(CultureInfo.InvariantCulture)}, capacity x{_capacityFactor.ToString(CultureInfo.InvariantCulture)}";
 
     public IReadOnlyList<WorkUnit> BuildUnits(IRateLimiter rateLimiter, CancellationToken cancellationToken)
     {
+        EventLog.Write("meta", value: _host.FdLimit, detail: "fd_limit");
+        EventLog.Write("meta", value: _host.FdReserved, detail: "fd_reserved");
+        EventLog.Write("meta", value: _host.Timeout.TotalMilliseconds, detail: "timeout_ms");
+        foreach (var endpoint in _endpoints)
+        {
+            EventLog.Write("meta", endpoint.Profile.Name, value: endpoint.Profile.RateLimitPerSecond, detail: "rate_limit");
+            EventLog.Write("meta", endpoint.Profile.Name, value: endpoint.Profile.CapacityPerSecond, detail: "capacity");
+            EventLog.Write("meta", endpoint.Profile.Name, value: endpoint.Profile.CallsPerElement, detail: "calls_per_element");
+        }
+
         _elements = new ElementRun[_elementCount];
         var units = new List<WorkUnit>(_elementCount);
         for (var e = 0; e < _elementCount; e++)
@@ -87,6 +113,7 @@ public sealed class FanOutScenario : IScenario
     {
         Interlocked.CompareExchange(ref _firstSubmittedAt, Stopwatch.GetTimestamp(), 0);
         var submittedAt = Stopwatch.GetTimestamp();
+        EventLog.Write("submit", call.Endpoint.Profile.Name, call.RequestId, call.Element.Index);
         var result = rateLimiter.ApplyRateLimit(
             call.Endpoint.Profile,
             ct => Send(call, submittedAt, ct),
@@ -101,7 +128,9 @@ public sealed class FanOutScenario : IScenario
     /// <summary>The task factory handed to the rate limiter: invoking it sends the call.</summary>
     private Task<ApiResult> Send(CallRef call, long submittedAt, CancellationToken cancellationToken)
     {
-        call.Endpoint.RecordRelease(call.EndpointSlot, Stopwatch.GetElapsedTime(submittedAt));
+        var waited = Stopwatch.GetElapsedTime(submittedAt);
+        call.Endpoint.RecordRelease(call.EndpointSlot, waited);
+        EventLog.Write("release", call.Endpoint.Profile.Name, call.RequestId, call.Element.Index, waited.TotalMilliseconds);
 
         // Going out even though its element has already failed: it costs vendor budget and a socket for nothing.
         // (A call released with an already-cancelled token is dropped by the host without opening a socket.)
@@ -134,6 +163,10 @@ public sealed class FanOutScenario : IScenario
         {
             call.Element.Fail($"{call.Endpoint.Profile.Name} {reason}");
         }
+        else if (task.IsCompletedSuccessfully)
+        {
+            call.Element.RecordOk();
+        }
     }
 
     public async Task WaitForCompletionAsync()
@@ -145,6 +178,11 @@ public sealed class FanOutScenario : IScenario
 
         // The watchers never throw; this just makes sure they've all finished before anything reads HasFailed.
         await Task.WhenAll(_failureWatchers);
+
+        foreach (var endpoint in _endpoints)
+        {
+            endpoint.Endpoint.WritePendingHealthEvent();
+        }
 
         if (_firstSubmittedAt != 0)
         {
@@ -232,6 +270,9 @@ public sealed class FanOutScenario : IScenario
     private sealed class ElementRun(int index, int calls, CancellationToken runToken)
     {
         private int _failed;
+        private int _okCalls;
+
+        public int Index => index;
 
         public CancellationTokenSource Cancellation { get; } = CancellationTokenSource.CreateLinkedTokenSource(runToken);
         public Task<ApiResult>?[] Tasks { get; } = new Task<ApiResult>?[calls];
@@ -243,7 +284,17 @@ public sealed class FanOutScenario : IScenario
             if (Interlocked.Exchange(ref _failed, 1) == 0)
             {
                 LogHelper.LogToFile($"Element {index} failed ({reason}); cancelling its remaining calls");
+                EventLog.Write("element_failed", element: index, detail: reason);
                 Cancellation.Cancel();
+            }
+        }
+
+        /// <summary>Counts a call that returned Ok; the last one completes the element. Assumes no retries.</summary>
+        public void RecordOk()
+        {
+            if (Interlocked.Increment(ref _okCalls) == calls && !HasFailed)
+            {
+                EventLog.Write("element_ok", element: index);
             }
         }
     }

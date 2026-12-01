@@ -33,6 +33,7 @@ if (options.ShowHelp)
 }
 
 LogHelper.OpenLogFile(options.LogFile);
+EventLog.Open(options.EventsFile);
 try
 {
     IScenario scenario = options.IsFanOut
@@ -54,6 +55,10 @@ try
     LogHelper.Log($"Limiter: {rateLimiter.GetType().Name}, dispatcher: {dispatcher}");
     LogHelper.Log(scenario.Description);
     LogHelper.Log($"Request log: {LogHelper.LogFilePath}");
+    LogHelper.Log($"Event log: {EventLog.FilePath}");
+    EventLog.Write("meta", detail: $"limiter={rateLimiter.GetType().Name}");
+    EventLog.Write("meta", detail: $"dispatcher={dispatcher}");
+    EventLog.Write("meta", detail: $"scenario={scenario.Description}");
     var stopwatch = Stopwatch.StartNew();
 
     await dispatcher.DispatchAsync(units);
@@ -87,4 +92,5 @@ catch (Exception ex)
 finally
 {
     LogHelper.CloseLogFile();
+    EventLog.Close();
 }

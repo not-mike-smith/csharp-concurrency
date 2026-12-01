@@ -55,6 +55,7 @@ public class BatchDispatcher(int batchSize, TimeSpan delayBetweenBatches, bool w
         {
             var submissions = batches[b].SelectMany(unit => unit.Submissions).ToList();
             LogHelper.LogToFile($"Starting batch {b + 1}/{batches.Count} ({batches[b].Length} units, {submissions.Count} requests)");
+            EventLog.Write("batch_start", value: b + 1, detail: $"{batches[b].Length} units");
             var tasks = submissions.Select(submit => submit().Task).ToList();
 
             if (waitForBatch)
@@ -62,6 +63,7 @@ public class BatchDispatcher(int batchSize, TimeSpan delayBetweenBatches, bool w
                 // Failures are tallied by the caller later; here we only need to know the batch is done.
                 await Task.WhenAll(tasks).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 LogHelper.LogToFile($"Batch {b + 1}/{batches.Count} finished");
+                EventLog.Write("batch_end", value: b + 1);
             }
 
             if (b < batches.Count - 1)

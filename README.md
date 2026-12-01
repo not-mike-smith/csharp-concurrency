@@ -47,6 +47,7 @@ dotnet run -- --count 30
 | `--dispatcher <name>` | `dumptruck` | Which `IDispatcher` to use. |
 | `--timeout-ms <n>` | `10000` (simple), `30000` (fanout) | How long a call waits for a response before giving up. A timed-out call returns `ApiResult.Timeout` and frees its connection. The fan-out default is the production timeout; it is longer than the slowest normal response, so only calls to a struggling endpoint time out. |
 | `--log-file <path>` | `logs/run-<timestamp>.log` | Where to write the per-request log. Relative paths are relative to the directory you run from. |
+| `--events-file <path>` | the log file's path with `.events.csv` | Where to write a CSV of events for plotting: one row per call submitted, released, opened, closed or refused an FD, plus endpoint health changes, element outcomes, batches and run settings. Columns: `t_ms,event,endpoint,request,element,value,detail`. Only the fan-out scenario records calls. |
 | `-h`, `--help` | | Print the options and the available limiter and dispatcher names. |
 
 These apply only with `--scenario simple` (the default). Passing them with `--scenario fanout` is an error:
@@ -61,6 +62,7 @@ These apply only with `--scenario fanout`. Passing them with `--scenario simple`
 | Option | Default | What it does |
 |---|---|---|
 | `--elements <n>` | `600` | Elements to process. Each one makes 30 calls. |
+| `--profile <name>` | `default` | Calls per element: `default` (E1 8, E2 8, E3 7, E4–E10 1 each: 30 calls) or `grown` (E1 10, E2 9, E3 9: 35 calls), as if a later code change added calls. |
 | `--fd-limit <n>` | `1024` | File descriptors the client process may have open (Lambda's limit). Each call in flight uses one. |
 | `--fd-reserved <n>` | `100` | File descriptors already used by the platform, so not available for calls. |
 | `--latency-scale <x>` | `1.0` | Multiplies every response time, to simulate a slower API. |
@@ -145,8 +147,10 @@ That's 30 calls per element. Each element is one unit, so `--dispatcher batch --
 
 **The endpoints** (`FakeEndpoint`) never answer 429. Past their capacity (`--capacity-factor` × the advertised limit) they degrade:
 
-- **Strained** while more than 1 s worth of requests arrives within a second: slower and some 5xx, up to 3× latency and 10% 5xx.
-- **Down** once more than 5 s worth arrives within 5 s: calls hang until the client times out. It recovers 15 s after the 5 s window was last overloaded.
+- **Strained** while it gets more than 10% over capacity within a second: slower and some 5xx, up to 3× latency and 10% 5xx.
+- **Down** once it gets more than 20% over capacity across 5 s: calls hang until the client times out. It recovers 15 s after that last happened.
+
+These thresholds assume the vendor's advertised limits include a safety factor, so a few calls of timing jitter don't hurt. The compliance check in the summary is still strict: one call over the advertised limit counts as a violation.
 
 Response times otherwise follow the same curve as the simple scenario, multiplied by `--latency-scale`. The default timeout is 30 s, the production value, so a healthy call never times out (the curve tops out at 30 s). That matters because there are no retries: with a 10 s timeout about 14% of calls time out, and only about 1% of elements would succeed.
 
@@ -405,6 +409,6 @@ To make an option valid only with your implementation, follow the pattern the `-
 | `ConcurrencyLimits/LatencyCurve.cs` | The fake APIs' normal response times, described in [How the fake API behaves](#how-the-fake-api-behaves). |
 | `ConcurrencyLimits/FakeEndpoint.cs` | One endpoint of a fake vendor API that degrades under load instead of answering 429, and records every arrival. |
 | `ConcurrencyLimits/EndpointHealth.cs` | `IEndpointHealthModel`, which decides how an endpoint behaves under load, and its supporting types. |
-| `ConcurrencyLimits/DegradingHealthModel.cs` | The health model: Strained (slower, some 5xx) while more than 1 s worth of requests arrives in a second; Down (calls hang until the client times out) once more than 5 s worth arrives in 5 s, until 15 s pass without that. |
+| `ConcurrencyLimits/DegradingHealthModel.cs` | The health model: Strained (slower, some 5xx) while more than 10% over capacity within a second; Down (calls hang until the client times out) once more than 20% over across 5 s, until 15 s pass without that. |
 | `ConcurrencyLimits/FakeClientHost.cs` | The calling machine (a Lambda): every open call holds a file descriptor, and running out throws `SocketException`. |
 | `ConcurrencyLimits/LogHelper.cs` | Console and log-file output. |

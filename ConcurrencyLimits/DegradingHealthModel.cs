@@ -4,14 +4,16 @@ namespace ConcurrencyLimits;
 /// An endpoint that degrades under load instead of answering 429:
 /// <list type="bullet">
 /// <item><b>Healthy</b>: normal latencies.</item>
-/// <item><b>Strained</b> while more than one short window's worth of requests arrives within the short window
-///   (1 s by default): slower and some calls get a 5xx, the more so the higher the load, up to a cap.</item>
-/// <item><b>Down</b> once more than one long window's worth arrives within the long window (5 s by default):
+/// <item><b>Strained</b> while the load over the short window (1 s by default) is above <c>strainAbove</c>:
+///   slower and some calls get a 5xx, the more so the higher the load, up to a cap.</item>
+/// <item><b>Down</b> once the load over the long window (5 s by default) is above <c>downAbove</c>:
 ///   calls hang until the client gives up. It recovers once <c>recovery</c> passes without the long window
-///   being overloaded again.</item>
+///   going above <c>downAbove</c> again.</item>
 /// </list>
-/// A client that never sends more than 5 s worth of requests in any 5 s can't take it down, but bursts
-/// above 1 s worth in a second strain it.
+/// The thresholds are above 1.0 because the vendor's advertised limits probably include a safety factor:
+/// by default it takes 10% over capacity in a second to strain an endpoint and 20% over across 5 s to take it
+/// down, so timing jitter of a few calls doesn't. Whether a client respected the advertised limit is checked
+/// separately, and strictly, by the scenario.
 /// </summary>
 public sealed class DegradingHealthModel : IEndpointHealthModel
 {
@@ -27,6 +29,8 @@ public sealed class DegradingHealthModel : IEndpointHealthModel
 
     private readonly double _latencyScale;
     private readonly double _maxStrainOverload;
+    private readonly double _strainAbove;
+    private readonly double _downAbove;
     private readonly TimeSpan _recovery;
     private readonly List<HealthTransition> _transitions = new();
 
@@ -34,12 +38,16 @@ public sealed class DegradingHealthModel : IEndpointHealthModel
     private TimeSpan _downUntil;
 
     /// <param name="latencyScale">Multiplies every latency, to simulate a slower API.</param>
+    /// <param name="strainAbove">Short-window load above which the endpoint is Strained.</param>
+    /// <param name="downAbove">Long-window load above which the endpoint goes Down.</param>
     /// <param name="maxStrainOverload">
     /// Strain stops getting worse above load 1 + this. The default 0.5 caps it at 3× latency and 10% 5xx,
     /// so a large burst the vendor allows isn't punished absurdly.
     /// </param>
     public DegradingHealthModel(
         double latencyScale = 1.0,
+        double strainAbove = 1.1,
+        double downAbove = 1.2,
         double maxStrainOverload = 0.5,
         TimeSpan? shortWindow = null,
         TimeSpan? longWindow = null,
@@ -47,6 +55,8 @@ public sealed class DegradingHealthModel : IEndpointHealthModel
     {
         _latencyScale = latencyScale;
         _maxStrainOverload = maxStrainOverload;
+        _strainAbove = strainAbove;
+        _downAbove = downAbove;
         ShortWindow = shortWindow ?? DefaultShortWindow;
         LongWindow = longWindow ?? DefaultLongWindow;
         _recovery = recovery ?? DefaultRecovery;
@@ -84,7 +94,7 @@ public sealed class DegradingHealthModel : IEndpointHealthModel
             if (now < _downUntil)
             {
                 // Still being hammered: the clock to recovery starts again.
-                if (load.LongRate > 1)
+                if (load.LongRate > _downAbove)
                 {
                     _downUntil = now + _recovery;
                 }
@@ -95,12 +105,12 @@ public sealed class DegradingHealthModel : IEndpointHealthModel
             MoveTo(EndpointHealth.Healthy, _downUntil, load: null);
         }
 
-        if (load.LongRate > 1)
+        if (load.LongRate > _downAbove)
         {
             MoveTo(EndpointHealth.Down, now, load);
             _downUntil = now + _recovery;
         }
-        else if (load.ShortRate > 1)
+        else if (load.ShortRate > _strainAbove)
         {
             if (_health != EndpointHealth.Strained)
             {

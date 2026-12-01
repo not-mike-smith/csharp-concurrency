@@ -20,6 +20,10 @@ public sealed class RunOptions
 
     public bool IsFanOut => Scenario.Equals(FanOutScenarioName, StringComparison.OrdinalIgnoreCase);
     public string LogFile { get; private set; } = Path.Combine("logs", $"run-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+    private string? _eventsFile;
+
+    /// <summary>The --events-file value, or the log file's path with a <c>.events.csv</c> extension.</summary>
+    public string EventsFile => _eventsFile ?? Path.ChangeExtension(LogFile, ".events.csv");
 
     // --scenario simple
     public int Count { get; private set; } = 1000;
@@ -27,6 +31,7 @@ public sealed class RunOptions
 
     // --scenario fanout
     public int Elements { get; private set; } = 600;
+    public string Profile { get; private set; } = FanOutScenario.DefaultProfileName;
     public int FdLimit { get; private set; } = FakeClientHost.DefaultFdLimit;
     public int FdReserved { get; private set; } = FakeClientHost.DefaultFdReserved;
     public double LatencyScale { get; private set; } = 1.0;
@@ -46,6 +51,8 @@ public sealed class RunOptions
           --timeout-ms <n>         How long a call waits for a response before timing out
                                    (default: {FakeApiService.DefaultTimeout.TotalMilliseconds} for {SimpleScenarioName}, {FakeClientHost.DefaultTimeout.TotalMilliseconds} for {FanOutScenarioName})
           --log-file <path>        Where to write the per-request log (default: logs/run-<timestamp>.log)
+          --events-file <path>     Where to write the CSV of events for plotting (default: the log file's path
+                                   with a .events.csv extension)
           -h, --help               Show this help
 
         Options for --scenario {SimpleScenarioName} (two methods on one API with a connection limit):
@@ -54,6 +61,7 @@ public sealed class RunOptions
 
         Options for --scenario {FanOutScenarioName} (each element makes 30 calls to 10 rate-limited endpoints):
           --elements <n>           Elements to process (default: 600)
+          --profile <name>         Endpoints and calls per element: {string.Join(", ", FanOutScenario.Profiles.Keys)} (default: {FanOutScenario.DefaultProfileName})
           --fd-limit <n>           File descriptors the client process may open (default: {FakeClientHost.DefaultFdLimit})
           --fd-reserved <n>        File descriptors already used by the platform (default: {FakeClientHost.DefaultFdReserved})
           --latency-scale <x>      Multiplies every response time, to simulate a slower API (default: 1.0)
@@ -99,6 +107,9 @@ public sealed class RunOptions
                 case "--log-file":
                     options.LogFile = NextValue();
                     break;
+                case "--events-file":
+                    options._eventsFile = NextValue();
+                    break;
                 case "--count":
                     simpleOptionUsed = arg;
                     options.Count = NextInt(minimum: 1);
@@ -110,6 +121,10 @@ public sealed class RunOptions
                 case "--elements":
                     fanOutOptionUsed = arg;
                     options.Elements = NextInt(minimum: 1);
+                    break;
+                case "--profile":
+                    fanOutOptionUsed = arg;
+                    options.Profile = NextName(FanOutScenario.Profiles.Keys.ToList(), "profile");
                     break;
                 case "--fd-limit":
                     fanOutOptionUsed = arg;

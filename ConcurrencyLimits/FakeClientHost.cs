@@ -59,16 +59,21 @@ public sealed class FakeClientHost
         if (!_sockets.Wait(0))
         {
             LogHelper.LogToFile($"ERROR: Out of file descriptors sending {endpoint.Profile.Name} request {requestId:D}");
+            EventLog.Write("fd_error", endpoint.Profile.Name, requestId, value: FdsInUse());
             throw new SocketException((int)SocketError.TooManyOpenSockets, "Too many open files");
         }
 
+        int fdsInUse;
         lock (_statsLock)
         {
             _openSockets++;
             _peakOpenSockets = Math.Max(_peakOpenSockets, _openSockets);
+            fdsInUse = FdReserved + _openSockets;
         }
 
         LogHelper.LogToFile($"Sending {endpoint.Profile.Name} request {requestId:D}");
+        EventLog.Write("open", endpoint.Profile.Name, requestId, value: fdsInUse);
+        var outcome = "Error";
         try
         {
             // Closing the connection, on timeout or cancellation, tells the endpoint to stop working on the call.
@@ -85,11 +90,13 @@ public sealed class FakeClientHost
             }
 
             LogHelper.LogToFile($"Received {endpoint.Profile.Name} response for {requestId:D}: {result}");
+            outcome = result.ToString();
             return result;
         }
         catch (OperationCanceledException)
         {
             LogHelper.LogToFile($"Cancelled {endpoint.Profile.Name} request {requestId:D} while in flight");
+            outcome = "Cancelled";
             throw;
         }
         finally
@@ -97,9 +104,19 @@ public sealed class FakeClientHost
             lock (_statsLock)
             {
                 _openSockets--;
+                fdsInUse = FdReserved + _openSockets;
             }
 
             _sockets.Release();
+            EventLog.Write("close", endpoint.Profile.Name, requestId, value: fdsInUse, detail: outcome);
+        }
+    }
+
+    private int FdsInUse()
+    {
+        lock (_statsLock)
+        {
+            return FdReserved + _openSockets;
         }
     }
 }
