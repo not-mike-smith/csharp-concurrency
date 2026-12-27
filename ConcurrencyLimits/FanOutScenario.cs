@@ -22,13 +22,20 @@ public sealed class FanOutScenario : IScenario
     /// <summary>
     /// The endpoints and how often each element calls them. In both, E1–E3 allow 60/s and E4–E10 are called once
     /// and allow 10/s. <c>default</c> is the real process (30 calls per element); <c>grown</c> is the same code after a
-    /// change that adds 5 more calls to the busy endpoints (35 per element).
+    /// change that adds 5 more calls to the busy endpoints (35 per element). <c>thirteen</c> is a wider process:
+    /// 13 endpoints, all allowing 20/s, with E1 called 16 times per element, E2 4 times and E3–E13 once (31 calls).
     /// </summary>
     public static IReadOnlyDictionary<string, IReadOnlyList<EndpointProfile>> Profiles { get; } =
         new Dictionary<string, IReadOnlyList<EndpointProfile>>(StringComparer.OrdinalIgnoreCase)
         {
             [DefaultProfileName] = Profile(8, 8, 7),
             ["grown"] = Profile(10, 9, 9),
+            ["thirteen"] =
+            [
+                new("E1") { CallsPerElement = 16, RateLimitPerSecond = 20 },
+                new("E2") { CallsPerElement = 4, RateLimitPerSecond = 20 },
+                .. Enumerable.Range(3, 11).Select(i => new EndpointProfile($"E{i}") { CallsPerElement = 1, RateLimitPerSecond = 20 }),
+            ],
         };
 
     private static IReadOnlyList<EndpointProfile> Profile(int e1, int e2, int e3) =>
@@ -43,6 +50,8 @@ public sealed class FanOutScenario : IScenario
     private readonly string _profileName;
     private readonly double _latencyScale;
     private readonly double _capacityFactor;
+    private readonly TimeSpan _minLatency;
+    private readonly TimeSpan _maxLatency;
     private readonly FakeClientHost _host;
     private readonly EndpointRun[] _endpoints;
     private readonly int _callsPerElement;
@@ -62,10 +71,12 @@ public sealed class FanOutScenario : IScenario
         var profiles = Profiles[options.Profile];
         _latencyScale = options.LatencyScale;
         _capacityFactor = options.CapacityFactor;
+        _minLatency = options.MinLatency;
+        _maxLatency = options.MaxLatency;
         _host = new FakeClientHost(options.FdLimit, options.FdReserved, TimeSpan.FromMilliseconds(options.TimeoutMs));
         _endpoints = profiles
             .Select(p => p with { CapacityFactor = options.CapacityFactor })
-            .Select(p => new EndpointRun(new FakeEndpoint(p, new DegradingHealthModel(options.LatencyScale)), _elementCount))
+            .Select(p => new EndpointRun(new FakeEndpoint(p, new DegradingHealthModel(options.LatencyScale, minLatency: options.MinLatency, maxLatency: options.MaxLatency)), _elementCount))
             .ToArray();
         _callsPerElement = profiles.Sum(p => p.CallsPerElement);
     }
@@ -73,7 +84,7 @@ public sealed class FanOutScenario : IScenario
     public string Description =>
         $"Fan-out ({_profileName}): {_elementCount} elements x {_callsPerElement} calls to {_endpoints.Length} endpoints, " +
         $"FDs: {_host.FdLimit} ({_host.FdReserved} reserved), timeout: {_host.Timeout.TotalMilliseconds}ms, " +
-        $"latency x{_latencyScale.ToString(CultureInfo.InvariantCulture)}, capacity x{_capacityFactor.ToString(CultureInfo.InvariantCulture)}";
+        $"latency {_minLatency.TotalMilliseconds}-{_maxLatency.TotalMilliseconds}ms x{_latencyScale.ToString(CultureInfo.InvariantCulture)}, capacity x{_capacityFactor.ToString(CultureInfo.InvariantCulture)}";
 
     public IReadOnlyList<WorkUnit> BuildUnits(IRateLimiter rateLimiter, CancellationToken cancellationToken)
     {

@@ -6,6 +6,9 @@ var limiters = new Dictionary<string, Func<RunOptions, IRateLimiter>>(StringComp
     ["yeeter"] = _ => new TaskYeeter(),
     ["skilift"] = _ => new SkiLift(TimeSpan.FromSeconds(1)),
     ["tokenbucket"] = _ => new TokenBucketLimiter(),
+    ["waterslide"] = o => new Waterslide(TimeSpan.FromSeconds(1), o.Seats),
+    ["waterslide-nowait"] = o => new Waterslide(TimeSpan.Zero, o.Seats),
+    ["capped"] = o => GuardedLimiter.PerEndpointCaps(o.Seats),
     ["guarded"] = o => new GuardedLimiter(o.MaxInFlight),
     // Bulkheads are sized from the endpoints' rate limits; the simple scenario's endpoints have none, so it gets none.
     ["guarded-bulkhead"] = o => o.IsFanOut

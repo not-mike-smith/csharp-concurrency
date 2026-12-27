@@ -6,6 +6,7 @@ public sealed class RunOptions
 {
     public const string BatchDispatcherName = "batch";
     public static readonly IReadOnlyList<string> GuardedLimiterNames = ["guarded", "guarded-bulkhead"];
+    public static readonly IReadOnlyList<string> SeatedLimiterNames = ["waterslide", "waterslide-nowait", "capped"];
     public const string SimpleScenarioName = "simple";
     public const string FanOutScenarioName = "fanout";
     public static readonly IReadOnlyList<string> ScenarioNames = [SimpleScenarioName, FanOutScenarioName];
@@ -37,6 +38,11 @@ public sealed class RunOptions
     public int FdReserved { get; private set; } = FakeClientHost.DefaultFdReserved;
     public double LatencyScale { get; private set; } = 1.0;
     public double CapacityFactor { get; private set; } = 1.0;
+    public TimeSpan MinLatency { get; private set; } = LatencyCurve.DefaultMin;
+    public TimeSpan MaxLatency { get; private set; } = LatencyCurve.DefaultMax;
+
+    // --limiter waterslide / waterslide-nowait / capped
+    public SeatRule Seats { get; private set; } = SeatRule.Rate;
 
     // --limiter guarded / guarded-bulkhead
     private int? _maxInFlight;
@@ -76,10 +82,16 @@ public sealed class RunOptions
           --fd-reserved <n>        File descriptors already used by the platform (default: {FakeClientHost.DefaultFdReserved})
           --latency-scale <x>      Multiplies every response time, to simulate a slower API (default: 1.0)
           --capacity-factor <x>    Endpoints' real capacity as a fraction of their advertised limit (default: 1.0)
+          --latency-ms <min>,<max> Range of normal response times, spread evenly on a log scale
+                                   (default: {LatencyCurve.DefaultMin.TotalMilliseconds},{LatencyCurve.DefaultMax.TotalMilliseconds})
 
         Options for --limiter {string.Join(" / ", GuardedLimiterNames)}:
           --max-in-flight <n>      Most calls in flight at once (default: 90% of the free FDs for {FanOutScenarioName},
                                    the connection limit for {SimpleScenarioName})
+
+        Options for --limiter {string.Join(" / ", SeatedLimiterNames)}:
+          --seats <rule>           Calls in flight each endpoint allows: rate (its rate limit per second) or
+                                   scaled (its rate limit times its calls per element) (default: rate)
 
         Options for --dispatcher {BatchDispatcherName}:
           --batch-size <n>         Units per batch: requests ({SimpleScenarioName}) or elements ({FanOutScenarioName}) (default: 100)
@@ -95,6 +107,7 @@ public sealed class RunOptions
         string? simpleOptionUsed = null;
         string? fanOutOptionUsed = null;
         string? guardedOptionUsed = null;
+        string? seatsOptionUsed = null;
 
         // Declared outside the loop so NextValue() can advance past an option's value.
         int i;
@@ -157,6 +170,14 @@ public sealed class RunOptions
                     fanOutOptionUsed = arg;
                     options.CapacityFactor = NextPositiveDouble();
                     break;
+                case "--latency-ms":
+                    fanOutOptionUsed = arg;
+                    (options.MinLatency, options.MaxLatency) = NextLatencyRange();
+                    break;
+                case "--seats":
+                    seatsOptionUsed = arg;
+                    options.Seats = SeatRules.ByName[NextName(SeatRules.ByName.Keys.ToList(), "seat rule")];
+                    break;
                 case "--max-in-flight":
                     guardedOptionUsed = arg;
                     options._maxInFlight = NextInt(minimum: 1);
@@ -184,6 +205,11 @@ public sealed class RunOptions
         if (guardedOptionUsed is not null && !GuardedLimiterNames.Contains(options.Limiter, StringComparer.OrdinalIgnoreCase))
         {
             throw new ArgumentException($"'{guardedOptionUsed}' only applies to '--limiter {string.Join("' or '--limiter ", GuardedLimiterNames)}'.");
+        }
+
+        if (seatsOptionUsed is not null && !SeatedLimiterNames.Contains(options.Limiter, StringComparer.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"'{seatsOptionUsed}' only applies to '--limiter {string.Join("' or '--limiter ", SeatedLimiterNames)}'.");
         }
 
         if (options.FdReserved >= options.FdLimit)
@@ -230,6 +256,20 @@ public sealed class RunOptions
                 throw new ArgumentException($"'{name}' must be an integer >= {minimum}, got '{value}'.");
             }
             return number;
+        }
+
+        (TimeSpan, TimeSpan) NextLatencyRange()
+        {
+            var name = args[i];
+            var value = NextValue();
+            var parts = value.Split(',');
+            if (parts.Length == 2
+                && int.TryParse(parts[0], out var min) && int.TryParse(parts[1], out var max)
+                && min >= 1 && max > min)
+            {
+                return (TimeSpan.FromMilliseconds(min), TimeSpan.FromMilliseconds(max));
+            }
+            throw new ArgumentException($"'{name}' must be <min>,<max> in whole milliseconds with 1 <= min < max, got '{value}'.");
         }
 
         double NextPositiveDouble()

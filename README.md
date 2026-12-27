@@ -62,10 +62,11 @@ These apply only with `--scenario fanout`. Passing them with `--scenario simple`
 | Option | Default | What it does |
 |---|---|---|
 | `--elements <n>` | `600` | Elements to process. Each one makes 30 calls. |
-| `--profile <name>` | `default` | Calls per element: `default` (E1 8, E2 8, E3 7, E4–E10 1 each: 30 calls) or `grown` (E1 10, E2 9, E3 9: 35 calls), as if a later code change added calls. |
+| `--profile <name>` | `default` | Calls per element: `default` (E1 8, E2 8, E3 7, E4–E10 1 each: 30 calls), `grown` (E1 10, E2 9, E3 9: 35 calls), as if a later code change added calls, or `thirteen` (13 endpoints, all 20/s: E1 16, E2 4, E3–E13 1 each: 31 calls). |
 | `--fd-limit <n>` | `1024` | File descriptors the client process may have open (Lambda's limit). Each call in flight uses one. |
 | `--fd-reserved <n>` | `100` | File descriptors already used by the platform, so not available for calls. |
 | `--latency-scale <x>` | `1.0` | Multiplies every response time, to simulate a slower API. |
+| `--latency-ms <min>,<max>` | `10,30000` | The range of normal response times, spread evenly on a log scale. `900,7000` averages 3 s with 5% under 1 s; `20,60` averages about 35 ms. |
 | `--capacity-factor <x>` | `1.0` | The endpoints' real capacity as a fraction of their advertised limit. Below 1.0, an endpoint struggles even when its limit is respected. |
 
 This applies only with `--limiter guarded` or `--limiter guarded-bulkhead`:
@@ -73,6 +74,12 @@ This applies only with `--limiter guarded` or `--limiter guarded-bulkhead`:
 | Option | Default | What it does |
 |---|---|---|
 | `--max-in-flight <n>` | 90% of the free FDs (fanout), `--max-connections` (simple) | The most calls in flight at once, across all endpoints. |
+
+This applies only with `--limiter waterslide`, `--limiter waterslide-nowait` or `--limiter capped`:
+
+| Option | Default | What it does |
+|---|---|---|
+| `--seats <rule>` | `rate` | Calls in flight each endpoint allows: `rate` (its rate limit, e.g. 20 for 20/s) or `scaled` (its rate limit × its calls per element, e.g. 320 for an endpoint called 16 times). |
 
 These apply only with `--dispatcher batch`. Passing them with any other dispatcher is an error:
 
@@ -175,7 +182,7 @@ The summary adds:
 
 For a write-up of these results for readers new to the project, with figures, see [docs/fanout-results.md](docs/fanout-results.md).
 
-`./experiments.sh` runs 13 named experiments, one after another (about 75 minutes), or just the ones you name: `./experiments.sh A B T2`. Each writes `logs/experiments/<run>.txt` (the summary), `.log` and `.events.csv`. All use 600 elements, the real process's 30 s timeout, and 1,024 FDs with 100 reserved. The **degraded vendor** has 70% of its advertised capacity, so a client sending at the advertised limit takes it down.
+`./experiments.sh` runs 13 named experiments, one after another (about 75 minutes), or just the ones you name: `./experiments.sh A B T2`. Each writes `logs/experiments/<run>.txt` (the summary), `.log` and `.events.csv`. All use 600 elements, the real process's 30 s timeout, and 1,024 FDs with 100 reserved. The **degraded vendor** has 70% of its advertised capacity, so a client sending at the advertised limit takes it down. `./experiments.sh --parallel waterslide` runs a separate set of eight, comparing the waterslide with token buckets on a 13-endpoint profile (about 12 minutes); see [the waterslide comparison](docs/waterslide-results.md).
 
 | Run | Limiter | Batching | Vendor | Peak FDs | Calls refused an FD | Elements complete | Complete elements/s | Busiest 5 s ÷ limit |
 |---|---|---|---|---|---|---|---|---|
@@ -235,7 +242,7 @@ Then, after `./experiments.sh`:
 .venv/bin/python plots/plot_runs.py summary A B A2 T2 E F E7 F7
 ```
 
-Run names are looked up in `logs/experiments/`; a path to any `.events.csv` works too. Figures are written to `logs/experiments/plots/` unless you pass `--out`. `--endpoint E4` changes which endpoint the timeline's arrivals panel shows.
+Run names are looked up in `logs/experiments/`; a path to any `.events.csv` works too. Figures are written to `logs/experiments/plots/` unless you pass `--out`. `--endpoint E4` changes which endpoint the timeline's arrivals panel shows, and `--rate-max 340` raises the top of that panel. `--limit-window 1` makes the summary's limit check use the busiest second instead of the busiest 5 s.
 
 ## How a run fits together
 
@@ -266,6 +273,9 @@ A **work unit** (`WorkUnit`) groups submissions that belong together, such as al
 | `skilift` | rate limiter (`SkiLift`) | The rate limiter from the refactor that failed integration testing. Per endpoint, a `SemaphoreSlim` with one "chair" per request its limit allows per second. A request takes a chair, waits 1 s, frees the chair, and only then starts its call. Never over the limit in any second, but every call waits at least 1 s, calls in flight aren't tracked, and cancellation is ignored. Endpoints without a limit skip it. |
 | `tokenbucket` | rate limiter (`TokenBucketLimiter`) | A queueing `TokenBucketRateLimiter` per endpoint (from `System.Threading.RateLimiting`), with a burst of a tenth of the limit and a refill rate of the limit minus the burst, so never over the limit in any second. Drops queued requests when their token is cancelled. Doesn't track calls in flight. Reports Warm when a request had to queue. |
 | `guarded` | rate limiter (`GuardedLimiter`) | The proposed replacement for the ski-lift. A `ConcurrencyLimiter` caps calls in flight across all endpoints (`--max-in-flight`, default 90% of the free FDs), held until each call finishes; then each endpoint's token bucket, as in `tokenbucket`. The slot is taken before the token, so freed slots can't release a burst past the vendor's limit. Every wait honours cancellation. Reports Warm when requests are queued or under 20% of slots are free. |
+| `waterslide` | rate limiter (`Waterslide`) | The ski-lift, except that a seat is freed only when the call it started finishes. Per endpoint, `--seats` seats; a request takes one, waits 1 s, sends its call, and frees the seat when the call ends. Calls in flight never exceed the seats, and with seats equal to the limit, never over the limit in any second. Cancellation is ignored. |
+| `waterslide-nowait` | rate limiter (`Waterslide`) | `waterslide` without the 1 s wait: a pure cap on calls in flight per endpoint, so the rate is seats ÷ response time. |
+| `capped` | rate limiter (`GuardedLimiter`) | A `ConcurrencyLimiter` per endpoint, sized by `--seats`, then that endpoint's token bucket, as in `tokenbucket`. No cap across endpoints: calls in flight are bounded by the sum of the caps. Every wait honours cancellation. |
 | `guarded-bulkhead` | rate limiter (`GuardedLimiter`) | `guarded` plus a `ConcurrencyLimiter` per endpoint holding its share of the cap, in proportion to its rate limit, so one struggling endpoint can't hold every slot. |
 | `dumptruck` | dispatcher (`Dumptruck`) | Submits every request immediately, in one tight loop. A zero point: no pacing at all. |
 | `batch` | dispatcher (`BatchDispatcher`) | Submits fixed-size batches with a delay between them, like code that saves to the DB periodically. Ignores the temperature. |
@@ -478,7 +488,8 @@ To make an option valid only with your implementation, follow the pattern the `-
 | `ConcurrencyLimits/TaskYeeter.cs` | The no-op rate limiter. |
 | `ConcurrencyLimits/SkiLift.cs` | The per-endpoint "ski-lift" rate limiter from the refactor that failed integration testing. |
 | `ConcurrencyLimits/TokenBucketLimiter.cs` | Token buckets per endpoint, and `RateLimitRejectedException`. |
-| `ConcurrencyLimits/GuardedLimiter.cs` | The in-flight cap + token buckets (+ optional bulkheads) replacement. |
+| `ConcurrencyLimits/GuardedLimiter.cs` | The in-flight cap + token buckets (+ optional bulkheads) replacement, and the per-endpoint-caps variant. |
+| `ConcurrencyLimits/Waterslide.cs` | The "waterslide" rate limiter, and the `--seats` rules. |
 | `ConcurrencyLimits/Dispatchers.cs` | The dispatcher interface, `Submission`, `WorkUnit`, `Dumptruck` and `BatchDispatcher`. |
 | `ConcurrencyLimits/FakeTask.cs` | `FakeApiService`, the request and response types, and the `SystemTemperature`, `ApiResult` and `RateLimitingResult` types. |
 | `ConcurrencyLimits/LatencyCurve.cs` | The fake APIs' normal response times, described in [How the fake API behaves](#how-the-fake-api-behaves). |

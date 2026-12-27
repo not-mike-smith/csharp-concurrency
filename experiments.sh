@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Runs the fan-out experiments that compare rate-limiting strategies. See "The fan-out experiments" in README.md.
 #
-# Usage: ./experiments.sh [--parallel] [run ...]
-#   With no run names, runs them all, one after another (about 75 minutes). Each run's summary goes to
+# Usage: ./experiments.sh [--parallel] [run ... | waterslide]
+#   With no run names, runs the original 13, one after another (about 75 minutes). "waterslide" runs the
+#   13-endpoint waterslide comparison instead (about 15 minutes with --parallel). Each run's summary goes to
 #   logs/experiments/<run>.txt and its per-request log to logs/experiments/<run>.log. --parallel starts the
 #   runs at the same time: they are mostly waiting, so it's much faster, but the extra CPU contention adds
 #   timing jitter, which affects whether the ski-lift goes over the vendor's limit.
@@ -54,12 +55,33 @@ declare -A RUNS=(
 )
 ORDER=(A B A2 B8 C D T2 T E F E7 F7 F7B)
 
+# --- The waterslide comparison: 13 endpoints at 20/s (E1 called 16 times per element, E2 4 times, the rest once),
+# batches of 20, healthy vendor. Seats "rate" = 20 per endpoint (260 in all); "scaled" = 20 x calls per element
+# (320 for E1, 80 for E2, 620 in all).
+WIDE="--scenario fanout --profile thirteen --elements 200 --dispatcher batch --batch-size 20 --batch-wait --batch-delay-ms 0"
+# A vendor under load from elsewhere: 0.9-7 s, averaging 3 s, with 5% of calls under 1 s.
+SLOW="--latency-ms 900,7000"
+# A fast vendor: 20-60 ms, averaging about 35 ms.
+FAST="--latency-ms 20,60"
+RUNS+=(
+  [WS]="$WIDE $SLOW --limiter waterslide --seats rate"
+  [WSX]="$WIDE $SLOW --limiter waterslide --seats scaled"
+  [CS]="$WIDE $SLOW --limiter capped --seats rate"
+  [CSX]="$WIDE $SLOW --limiter capped --seats scaled"
+  [GS]="$WIDE $SLOW --limiter guarded"
+  [WF]="$WIDE $FAST --limiter waterslide --seats rate"
+  [WNF]="$WIDE $FAST --limiter waterslide-nowait --seats rate"
+  [GF]="$WIDE $FAST --limiter guarded"
+)
+WATERSLIDE_ORDER=(WS WSX CS CSX GS WF WNF GF)
+
 parallel=false
 if [[ "${1:-}" == "--parallel" ]]; then parallel=true; shift; fi
 selected=("$@")
 if [[ ${#selected[@]} -eq 0 ]]; then selected=("${ORDER[@]}"); fi
+if [[ "${selected[*]}" == "waterslide" ]]; then selected=("${WATERSLIDE_ORDER[@]}"); fi
 for run in "${selected[@]}"; do
-  if [[ -z "${RUNS[$run]:-}" ]]; then echo "Unknown run '$run'. Runs: ${ORDER[*]}" >&2; exit 2; fi
+  if [[ -z "${RUNS[$run]:-}" ]]; then echo "Unknown run '$run'. Runs: ${ORDER[*]} ${WATERSLIDE_ORDER[*]} (or 'waterslide')" >&2; exit 2; fi
 done
 
 dotnet build --nologo -v q ConcurrencyLimits.slnx

@@ -28,6 +28,8 @@ public sealed class DegradingHealthModel : IEndpointHealthModel
     private const double StrainErrorRate = 0.2;
 
     private readonly double _latencyScale;
+    private readonly TimeSpan _minLatency;
+    private readonly TimeSpan _maxLatency;
     private readonly double _maxStrainOverload;
     private readonly double _strainAbove;
     private readonly double _downAbove;
@@ -38,6 +40,8 @@ public sealed class DegradingHealthModel : IEndpointHealthModel
     private TimeSpan _downUntil;
 
     /// <param name="latencyScale">Multiplies every latency, to simulate a slower API.</param>
+    /// <param name="minLatency">The fastest normal response (default: <see cref="LatencyCurve.DefaultMin"/>).</param>
+    /// <param name="maxLatency">The slowest normal response (default: <see cref="LatencyCurve.DefaultMax"/>).</param>
     /// <param name="strainAbove">Short-window load above which the endpoint is Strained.</param>
     /// <param name="downAbove">Long-window load above which the endpoint goes Down.</param>
     /// <param name="maxStrainOverload">
@@ -51,9 +55,13 @@ public sealed class DegradingHealthModel : IEndpointHealthModel
         double maxStrainOverload = 0.5,
         TimeSpan? shortWindow = null,
         TimeSpan? longWindow = null,
-        TimeSpan? recovery = null)
+        TimeSpan? recovery = null,
+        TimeSpan? minLatency = null,
+        TimeSpan? maxLatency = null)
     {
         _latencyScale = latencyScale;
+        _minLatency = minLatency ?? LatencyCurve.DefaultMin;
+        _maxLatency = maxLatency ?? LatencyCurve.DefaultMax;
         _maxStrainOverload = maxStrainOverload;
         _strainAbove = strainAbove;
         _downAbove = downAbove;
@@ -79,9 +87,9 @@ public sealed class DegradingHealthModel : IEndpointHealthModel
         var overload = Math.Min(load.ShortRate - 1, _maxStrainOverload);
         return _health switch
         {
-            EndpointHealth.Healthy => new CallPlan(LatencyCurve.Next() * _latencyScale, ServerError: false),
+            EndpointHealth.Healthy => new CallPlan(LatencyCurve.Next(_minLatency, _maxLatency) * _latencyScale, ServerError: false),
             EndpointHealth.Strained => new CallPlan(
-                LatencyCurve.Next() * _latencyScale * (1 + StrainSlowdown * overload * overload),
+                LatencyCurve.Next(_minLatency, _maxLatency) * _latencyScale * (1 + StrainSlowdown * overload * overload),
                 ServerError: Random.Shared.NextDouble() < StrainErrorRate * overload),
             _ => new CallPlan(Timeout.InfiniteTimeSpan, ServerError: false),
         };

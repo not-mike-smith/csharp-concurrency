@@ -21,12 +21,16 @@ namespace ConcurrencyLimits;
 /// without being sent, and the token is passed on to the call so it can be abandoned in flight too.
 /// Reports Warm when requests are queued for an in-flight slot or fewer than 20% of the slots are free.
 /// </para>
+/// <see cref="PerEndpointCaps"/> builds a variant with no in-flight cap across endpoints: just a
+/// <see cref="ConcurrencyLimiter"/> per endpoint, sized by a <see cref="SeatRule"/>, and the token buckets. Calls in
+/// flight are then bounded only by the sum of the endpoints' caps.
 /// </summary>
 public sealed class GuardedLimiter : IRateLimiter
 {
-    private readonly int _maxInFlight;
-    private readonly bool _bulkheads;
-    private readonly ConcurrencyLimiter _inFlight;
+    private readonly int? _maxInFlight;
+    private readonly Func<EndpointProfile, int>? _bulkheadSize;
+    private readonly string _bulkheadDescription;
+    private readonly ConcurrencyLimiter? _inFlight;
 
     // ApplyRateLimit is never called concurrently, so plain Dictionaries are safe.
     private readonly Dictionary<EndpointProfile, RateLimiter> _buckets = new();
@@ -46,8 +50,8 @@ public sealed class GuardedLimiter : IRateLimiter
         }
 
         _maxInFlight = maxInFlight;
-        _bulkheads = bulkheads;
-        TotalRatePerSecond = totalRatePerSecond;
+        _bulkheadSize = bulkheads ? e => Math.Max(1, maxInFlight * e.RateLimitPerSecond / totalRatePerSecond) : null;
+        _bulkheadDescription = bulkheads ? ", bulkheads" : "";
         _inFlight = new ConcurrencyLimiter(new ConcurrencyLimiterOptions
         {
             PermitLimit = maxInFlight,
@@ -56,7 +60,17 @@ public sealed class GuardedLimiter : IRateLimiter
         });
     }
 
-    public int TotalRatePerSecond { get; }
+    private GuardedLimiter(SeatRule seats)
+    {
+        _bulkheadSize = e => seats.SeatsFor(e);
+        _bulkheadDescription = $"per-endpoint caps={seats.Describe()}";
+    }
+
+    /// <summary>
+    /// A cap on each endpoint's calls in flight, sized by <paramref name="seats"/>, plus the token buckets; no cap
+    /// across endpoints.
+    /// </summary>
+    public static GuardedLimiter PerEndpointCaps(SeatRule seats) => new(seats);
 
     public RateLimitingResult<TResult> ApplyRateLimit<TResult>(
         EndpointProfile endpoint,
@@ -64,7 +78,7 @@ public sealed class GuardedLimiter : IRateLimiter
         CancellationToken cancellationToken)
     {
         // Read before this request queues, so it describes the load the request arrived into.
-        var stats = _inFlight.GetStatistics();
+        var stats = _inFlight?.GetStatistics();
         var warm = stats is not null
                    && (stats.CurrentQueuedCount > 0 || stats.CurrentAvailablePermits < _maxInFlight * 0.2);
 
@@ -85,7 +99,7 @@ public sealed class GuardedLimiter : IRateLimiter
         // Each lease is released when this method finishes: after the call completes, or as soon as a later wait
         // is cancelled. A token bucket's lease holds nothing, so releasing it early or late makes no difference.
         using var bulkheadLease = bulkhead is null ? null : await AcquireAsync(bulkhead, cancellationToken);
-        using var slotLease = await AcquireAsync(_inFlight, cancellationToken);
+        using var slotLease = _inFlight is null ? null : await AcquireAsync(_inFlight, cancellationToken);
         using var tokenLease = bucket is null ? null : await AcquireAsync(bucket, cancellationToken);
         return await taskFactory(cancellationToken);
     }
@@ -119,7 +133,7 @@ public sealed class GuardedLimiter : IRateLimiter
 
     private RateLimiter? BulkheadFor(EndpointProfile endpoint)
     {
-        if (!_bulkheads || endpoint.RateLimitPerSecond <= 0)
+        if (_bulkheadSize is null || endpoint.RateLimitPerSecond <= 0)
         {
             return null;
         }
@@ -128,7 +142,7 @@ public sealed class GuardedLimiter : IRateLimiter
         {
             _bulkheadsByEndpoint[endpoint] = bulkhead = new ConcurrencyLimiter(new ConcurrencyLimiterOptions
             {
-                PermitLimit = BulkheadSize(endpoint),
+                PermitLimit = _bulkheadSize(endpoint),
                 QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
                 QueueLimit = int.MaxValue,
             });
@@ -136,10 +150,7 @@ public sealed class GuardedLimiter : IRateLimiter
         return bulkhead;
     }
 
-    /// <summary>The endpoint's share of the in-flight cap, in proportion to its rate limit; at least 1.</summary>
-    public int BulkheadSize(EndpointProfile endpoint) =>
-        Math.Max(1, _maxInFlight * endpoint.RateLimitPerSecond / TotalRatePerSecond);
-
-    public override string ToString() =>
-        $"Guarded(max in flight={_maxInFlight}{(_bulkheads ? ", bulkheads" : "")})";
+    public override string ToString() => _inFlight is null
+        ? $"Capped({_bulkheadDescription}, token buckets)"
+        : $"Guarded(max in flight={_maxInFlight}{_bulkheadDescription})";
 }

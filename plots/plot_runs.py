@@ -30,14 +30,14 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
 DEFAULT_DIR = Path("logs/experiments")
-COMPLIANCE_WINDOW_S = 5.0
+COMPLIANCE_WINDOW_S = 5.0  # the summary's default; --limit-window changes it
 
 # Colours from the validated reference palette (light mode). Status colours mean status only.
 SURFACE = "#ffffff"
 TEXT = "#191919"
 TEXT_2 = "#666666"
 GRID = "#e6e6e6"
-SERIES = ["#257de0", "#f47230", "#00b894"]  # categorical slots 1-3, in fixed order
+SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"]  # categorical slots 1-5, in fixed order
 GOOD, WARNING, CRITICAL = "#0aac23", "#fbb315", "#dc3c3d"
 HEALTH_COLOURS = {"Healthy": GOOD, "Strained": WARNING, "Down": CRITICAL}
 
@@ -77,13 +77,23 @@ class Run:
         return m.group(1) if m else "1"
 
     @property
+    def latency(self) -> str:
+        """The normal response-time range, if the run changed it from the default."""
+        m = re.search(r"latency (\d+)-(\d+)ms", self.description)
+        if not m or (m.group(1), m.group(2)) == ("10", "30000"):
+            return ""
+        lo, hi = (int(v) for v in m.groups())
+        fmt = lambda ms: f"{ms / 1000:g} s" if ms >= 1000 else f"{ms} ms"  # noqa: E731
+        return f"responses {fmt(lo)}–{fmt(hi)}"
+
+    @property
     def title(self) -> str:
         return f"{self.name}: {short_limiter(self.limiter)}, {short_dispatcher(self.dispatcher)}"
 
     @property
     def subtitle(self) -> str:
         vendor = "healthy vendor" if self.capacity_factor in ("1", "1.0") else f"vendor at {float(self.capacity_factor):.0%} capacity"
-        return f"{vendor} · {self.elements} elements"
+        return " · ".join(p for p in (vendor, self.latency, f"{self.elements} elements") if p)
 
     def peak_fds(self) -> float:
         return max((v for _, v in self.fd_steps), default=self.fd_reserved)
@@ -92,16 +102,16 @@ class Run:
         duration = self.end - self.first_submit
         return len(self.elements_ok) / duration if duration > 0 else 0.0
 
-    def worst_compliance(self) -> tuple[str, float]:
-        """The endpoint with the most calls in any 5 s, as a fraction of what its limit allows in 5 s."""
+    def worst_compliance(self, window_s: float = COMPLIANCE_WINDOW_S) -> tuple[str, float]:
+        """The endpoint with the most calls in any window, as a fraction of what its limit allows in that window."""
         worst = ("", 0.0)
         for ep, times in self.arrivals.items():
-            allowed = self.rate_limit.get(ep, 0) * COMPLIANCE_WINDOW_S
+            allowed = self.rate_limit.get(ep, 0) * window_s
             if allowed <= 0 or not times:
                 continue
             t = np.sort(np.asarray(times))
             # For each arrival, how many arrivals fall in [t, t + 5 s).
-            counts = np.searchsorted(t, t + COMPLIANCE_WINDOW_S, side="left") - np.arange(len(t))
+            counts = np.searchsorted(t, t + window_s, side="left") - np.arange(len(t))
             ratio = counts.max() / allowed
             if ratio > worst[1]:
                 worst = (ep, ratio)
@@ -109,6 +119,12 @@ class Run:
 
 
 def short_limiter(text: str) -> str:
+    if text.startswith("Waterslide"):
+        wait = "" if "wait=1000ms" in text else ", no wait"
+        seats = ", seats × calls" if "rate x calls" in text else ""
+        return f"waterslide{wait}{seats}"
+    if text.startswith("Capped"):
+        return "per-endpoint caps + buckets" + (", × calls" if "rate x calls" in text else "")
     if text.startswith("SkiLift"):
         return "ski-lift"
     if text.startswith("TokenBucket"):
@@ -267,7 +283,7 @@ def plot_elements(ax, run: Run, total: int) -> None:
     ax.set_ylim(0, total * 1.05)
 
 
-def timeline(runs: list[Run], endpoint: str, out: Path) -> None:
+def timeline(runs: list[Run], endpoint: str, out: Path, rate_max: float | None = None) -> None:
     rows = [("File descriptors in use", 3.0), (f"{endpoint} calls arriving per second", 2.2),
             ("Endpoint health", 2.0), ("Elements", 1.8)]
     fig, axes = plt.subplots(len(rows), len(runs), figsize=(5.4 * len(runs) + 0.8, 10.5), squeeze=False,
@@ -275,7 +291,7 @@ def timeline(runs: list[Run], endpoint: str, out: Path) -> None:
                              sharex="col")
     fig.patch.set_facecolor(SURFACE)
     fd_max = max(r.fd_limit for r in runs) * 1.08
-    rate_max = max(max(r.rate_limit.get(endpoint, 0) for r in runs) * 1.6, 1)
+    rate_max = rate_max or max(max(r.rate_limit.get(endpoint, 0) for r in runs) * 1.6, 1)
     total = max(r.elements for r in runs)
     for col, run in enumerate(runs):
         ax_fd, ax_rate, ax_health, ax_el = axes[:, col]
@@ -300,8 +316,9 @@ def timeline(runs: list[Run], endpoint: str, out: Path) -> None:
     print(f"Wrote {out}")
 
 
-def summary(runs: list[Run], out: Path, limit_check: bool = True) -> None:
-    families = {"ski-lift": SERIES[0], "token buckets": SERIES[1], "guarded": SERIES[2]}
+def summary(runs: list[Run], out: Path, limit_check: bool = True, limit_window_s: float = COMPLIANCE_WINDOW_S) -> None:
+    families = {"ski-lift": SERIES[0], "token buckets": SERIES[1], "guarded": SERIES[2],
+                "waterslide": SERIES[3], "per-endpoint caps": SERIES[4]}
 
     def family(run: Run) -> str:
         return next((f for f in families if short_limiter(run.limiter).startswith(f)), "ski-lift")
@@ -312,7 +329,8 @@ def summary(runs: list[Run], out: Path, limit_check: bool = True) -> None:
         ("Complete elements per second", [r.complete_per_second() for r in runs], None, "{:.2f}"),
         ("Peak file descriptors in use", [r.peak_fds() for r in runs], ("FD limit", max(r.fd_limit for r in runs)), "{:.0f}"),
         ("Calls refused an FD", [len(r.fd_errors) for r in runs], None, "{:,}"),
-        ("Busiest 5 s at worst endpoint ÷ its limit", [r.worst_compliance()[1] for r in runs], ("limit", 1.0), "{:.2f}"),
+        (f"Busiest {limit_window_s:g} s at worst endpoint ÷ its limit", [r.worst_compliance(limit_window_s)[1] for r in runs],
+         ("limit", 1.0), "{:.2f}"),
     ]
     if not limit_check:
         metrics = metrics[:-1]
@@ -353,14 +371,18 @@ def main() -> None:
     parser.add_argument("--out", type=Path, help="output PNG (default: <dir>/plots/<figure>-<runs>.png)")
     parser.add_argument("--no-limit-check", action="store_true",
                         help="summary only: leave out the panel comparing each run's busiest 5 s with the vendor's limit")
+    parser.add_argument("--rate-max", type=float,
+                        help="timeline only: top of the arrivals panel, in calls/s (default: 1.6 x the endpoint's limit)")
+    parser.add_argument("--limit-window", type=float, default=COMPLIANCE_WINDOW_S,
+                        help=f"summary only: window, in seconds, for the busiest-calls check (default: {COMPLIANCE_WINDOW_S:g})")
     args = parser.parse_args()
 
     runs = [load(*resolve(arg, args.dir)) for arg in args.runs]
     out = args.out or args.dir / "plots" / f"{args.figure}-{'-'.join(r.name for r in runs)}.png"
     if args.figure == "timeline":
-        timeline(runs, args.endpoint, out)
+        timeline(runs, args.endpoint, out, args.rate_max)
     else:
-        summary(runs, out, limit_check=not args.no_limit_check)
+        summary(runs, out, limit_check=not args.no_limit_check, limit_window_s=args.limit_window)
 
 
 if __name__ == "__main__":
