@@ -18,6 +18,7 @@ public enum ApiResult : byte
     Ok = 0,
     Timeout = 1,
     Over400 = 2,
+    ServerError = 3,
 }
 
 public class Method1Request
@@ -75,17 +76,6 @@ public class FakeApiService
         LogHelper.LogToFile(log);
     }
 
-    private static TimeSpan GetNextWaitTime()
-    {
-        // Random.Shared is a static, thread-safe instance; there's nothing to construct.
-        // NextDouble() only returns [0, 1), so scale it into [minValue, maxValue) ourselves.
-        var minValue = Math.Log(10d);
-        var maxValue = Math.Log(30_000d);
-        var waitTimeLn = minValue + Random.Shared.NextDouble() * (maxValue - minValue);
-        var waitTimeInMs = Math.Exp(waitTimeLn);
-        return TimeSpan.FromMilliseconds((int)waitTimeInMs);
-    }
-
     private async Task<ApiResult> FakeApiCall(Guid requestId)
     {
         // Wait(0) checks for and takes a connection in one atomic step, returning false instead of blocking.
@@ -105,7 +95,7 @@ public class FakeApiService
         {
             // WaitAsync gives up on the delay (throwing TimeoutException) if it runs past the timeout,
             // the same way a real client stops waiting on a slow response.
-            await Task.Delay(GetNextWaitTime()).WaitAsync(Timeout);
+            await Task.Delay(LatencyCurve.Next()).WaitAsync(Timeout);
             return requestId.ToString().EndsWith("00") ? ApiResult.Over400 : ApiResult.Ok; // ~0.4% fail
         }
         catch (TimeoutException)
