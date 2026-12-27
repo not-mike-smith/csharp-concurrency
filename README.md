@@ -242,7 +242,7 @@ Then, after `./experiments.sh`:
 .venv/bin/python plots/plot_runs.py summary A B A2 T2 E F E7 F7
 ```
 
-Run names are looked up in `logs/experiments/`; a path to any `.events.csv` works too. Figures are written to `logs/experiments/plots/` unless you pass `--out`. `--endpoint E4` changes which endpoint the timeline's arrivals panel shows, and `--rate-max 340` raises the top of that panel. `--limit-window 1` makes the summary's limit check use the busiest second instead of the busiest 5 s.
+Run names are looked up in `logs/experiments/`; a path to any `.events.csv` works too. Figures are written to `logs/experiments/plots/` unless you pass `--out`. `--endpoint E4` changes which endpoint the timeline's arrivals panel shows, and `--rate-max 340` raises the top of that panel. `--limit-window 1` makes the summary's limit check use the busiest second instead of the busiest 5 s. `--shared-time` gives every timeline column the same time axis, so run lengths compare directly. `plots/seat_diagram.py` draws the schematic in the waterslide write-up.
 
 ## How a run fits together
 
@@ -501,3 +501,5 @@ To make an option valid only with your implementation, follow the pattern the `-
 | `ConcurrencyLimits/EventLog.cs` | The CSV of events for plotting. |
 | `experiments.sh` | Runs the named fan-out experiments. |
 | `plots/plot_runs.py` | Timeline and summary figures from runs' event CSVs. |
+| `plots/seat_diagram.py` | The schematic of how the waterslide and token buckets use their seats. |
+| `docs/` | Write-ups of the experiment results, with their figures. |

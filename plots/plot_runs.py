@@ -87,6 +87,14 @@ class Run:
         return f"responses {fmt(lo)}–{fmt(hi)}"
 
     @property
+    def mean_latency(self) -> str:
+        """The average normal response time: (max − min) / ln(max / min) for the log-uniform curve."""
+        m = re.search(r"latency (\d+)-(\d+)ms", self.description)
+        lo, hi = (int(v) for v in m.groups()) if m else (10, 30000)
+        ms = (hi - lo) / np.log(hi / lo)
+        return f"~{ms / 1000:.2g} s" if ms >= 1000 else f"~{ms:.0f} ms"
+
+    @property
     def title(self) -> str:
         return f"{self.name}: {short_limiter(self.limiter)}, {short_dispatcher(self.dispatcher)}"
 
@@ -124,7 +132,7 @@ def short_limiter(text: str) -> str:
         seats = ", seats × calls" if "rate x calls" in text else ""
         return f"waterslide{wait}{seats}"
     if text.startswith("Capped"):
-        return "per-endpoint caps + buckets" + (", × calls" if "rate x calls" in text else "")
+        return "per-endpoint caps" + (" × calls" if "rate x calls" in text else "")
     if text.startswith("SkiLift"):
         return "ski-lift"
     if text.startswith("TokenBucket"):
@@ -220,9 +228,12 @@ def plot_fds(ax, run: Run, ymax: float) -> None:
         ax.axvline(start, color=GRID, linewidth=0.8, zorder=0)
     ax.step(times, values, where="post", color=SERIES[0], linewidth=1.2)
     ax.axhline(run.fd_limit, color=CRITICAL, linewidth=1, linestyle="--")
-    ax.text(run.end, run.fd_limit, f"FD limit {run.fd_limit:.0f} ", color=TEXT_2, fontsize=8, ha="right", va="bottom")
+    # x in axes coordinates, so labels sit at the panel's right edge whatever its time range.
+    ax.text(1.0, run.fd_limit, f"FD limit {run.fd_limit:.0f} ", color=TEXT_2, fontsize=8, ha="right", va="bottom",
+            transform=ax.get_yaxis_transform())
     ax.axhline(run.fd_reserved, color=TEXT_2, linewidth=0.8, linestyle=":")
-    ax.text(run.end, run.fd_reserved, f"reserved {run.fd_reserved:.0f} ", color=TEXT_2, fontsize=8, ha="right", va="bottom")
+    ax.text(1.0, run.fd_reserved, f"reserved {run.fd_reserved:.0f} ", color=TEXT_2, fontsize=8, ha="right", va="bottom",
+            transform=ax.get_yaxis_transform())
     if run.fd_errors:
         ax.plot(run.fd_errors, [ymax * 0.985] * len(run.fd_errors), "|", color=CRITICAL, markersize=8, alpha=0.5)
         verdict, colour = f"Out of FDs: {len(run.fd_errors):,} calls refused", CRITICAL
@@ -249,7 +260,8 @@ def plot_arrivals(ax, run: Run, endpoint: str, ymax: float) -> None:
     ax.text(0, limit, f" limit {limit:.0f}/s", color=TEXT_2, fontsize=8, va="bottom")
     if capacity and capacity < limit:
         ax.axhline(capacity, color=TEXT_2, linewidth=1, linestyle=":")
-        ax.text(run.end, capacity, f"real capacity {capacity:.0f}/s ", color=TEXT_2, fontsize=8, ha="right", va="top")
+        ax.text(1.0, capacity, f"real capacity {capacity:.0f}/s ", color=TEXT_2, fontsize=8, ha="right", va="top",
+                transform=ax.get_yaxis_transform())
     ax.set_ylim(0, ymax)
 
 
@@ -283,12 +295,12 @@ def plot_elements(ax, run: Run, total: int) -> None:
     ax.set_ylim(0, total * 1.05)
 
 
-def timeline(runs: list[Run], endpoint: str, out: Path, rate_max: float | None = None) -> None:
+def timeline(runs: list[Run], endpoint: str, out: Path, rate_max: float | None = None, shared_time: bool = False) -> None:
     rows = [("File descriptors in use", 3.0), (f"{endpoint} calls arriving per second", 2.2),
             ("Endpoint health", 2.0), ("Elements", 1.8)]
     fig, axes = plt.subplots(len(rows), len(runs), figsize=(5.4 * len(runs) + 0.8, 10.5), squeeze=False,
                              gridspec_kw={"height_ratios": [h for _, h in rows], "hspace": 0.35, "wspace": 0.28},
-                             sharex="col")
+                             sharex=True if shared_time else "col")
     fig.patch.set_facecolor(SURFACE)
     fd_max = max(r.fd_limit for r in runs) * 1.08
     rate_max = rate_max or max(max(r.rate_limit.get(endpoint, 0) for r in runs) * 1.6, 1)
@@ -301,10 +313,11 @@ def timeline(runs: list[Run], endpoint: str, out: Path, rate_max: float | None =
         plot_arrivals(ax_rate, run, endpoint, rate_max)
         plot_health(ax_health, run)
         plot_elements(ax_el, run, total)
-        ax_fd.set_title(f"{run.title}\n", color=TEXT, fontsize=11, fontweight="bold", loc="left")
+        # Long titles step down a size so they don't run into the next column's.
+        ax_fd.set_title(f"{run.title}\n", color=TEXT, fontsize=11 if len(run.title) <= 50 else 9.5, fontweight="bold", loc="left")
         ax_fd.text(0, 1.02, run.subtitle, transform=ax_fd.transAxes, color=TEXT_2, fontsize=9)
         ax_el.set_xlabel("seconds", color=TEXT_2, fontsize=9)
-        ax_el.set_xlim(0, run.end)
+        ax_el.set_xlim(0, max(r.end for r in runs) if shared_time else run.end)
 
     # One legend per panel type, in the first column; it names every colour so identity is never colour alone.
     axes[1, 0].legend(loc="upper right", fontsize=8, frameon=False, labelcolor=TEXT)
@@ -325,13 +338,17 @@ def summary(runs: list[Run], out: Path, limit_check: bool = True, limit_window_s
 
     names = [r.name for r in runs]
     colours = [families[family(r)] for r in runs]
+    refused = [len(r.fd_errors) for r in runs]
     metrics = [
         ("Complete elements per second", [r.complete_per_second() for r in runs], None, "{:.2f}"),
-        ("Peak file descriptors in use", [r.peak_fds() for r in runs], ("FD limit", max(r.fd_limit for r in runs)), "{:.0f}"),
-        ("Calls refused an FD", [len(r.fd_errors) for r in runs], None, "{:,}"),
+        ("Peak file descriptors in use" + ("" if any(refused) else " (no run ran out)"), [r.peak_fds() for r in runs],
+         ("FD limit", max(r.fd_limit for r in runs)), "{:.0f}"),
+        ("Calls refused an FD", refused, None, "{:,}"),
         (f"Busiest {limit_window_s:g} s at worst endpoint ÷ its limit", [r.worst_compliance(limit_window_s)[1] for r in runs],
-         ("limit", 1.0), "{:.2f}"),
+         ("limit", 1.0), "{:.2g}"),
     ]
+    if not any(refused):
+        del metrics[2]  # all zeros; the peak-FD panel's title says so
     if not limit_check:
         metrics = metrics[:-1]
     fig, axes = plt.subplots(len(metrics), 1, figsize=(max(6.0, 0.9 * len(runs) + 2), 2.5 * len(metrics)), sharex=True,
@@ -351,6 +368,9 @@ def summary(runs: list[Run], out: Path, limit_check: bool = True, limit_window_s
         top = max(max(values, default=0), reference[1] if reference else 0)
         ax.set_ylim(0, top * 1.2 if top else 1)
         ax.set_title(title, color=TEXT, fontsize=10, loc="left")
+    # When the runs' response times differ, each tick says what they averaged.
+    if len({r.mean_latency for r in runs}) > 1:
+        names = [f"{r.name}\n{r.mean_latency}" for r in runs]
     axes[-1].set_xticks(x, names)
     # Colours stay tied to the family (never re-assigned by position); the legend lists only families shown.
     present = [f for f in families if any(family(r) == f for r in runs)]
@@ -373,6 +393,8 @@ def main() -> None:
                         help="summary only: leave out the panel comparing each run's busiest 5 s with the vendor's limit")
     parser.add_argument("--rate-max", type=float,
                         help="timeline only: top of the arrivals panel, in calls/s (default: 1.6 x the endpoint's limit)")
+    parser.add_argument("--shared-time", action="store_true",
+                        help="timeline only: give every column the same time axis, so run lengths compare directly")
     parser.add_argument("--limit-window", type=float, default=COMPLIANCE_WINDOW_S,
                         help=f"summary only: window, in seconds, for the busiest-calls check (default: {COMPLIANCE_WINDOW_S:g})")
     args = parser.parse_args()
@@ -380,7 +402,7 @@ def main() -> None:
     runs = [load(*resolve(arg, args.dir)) for arg in args.runs]
     out = args.out or args.dir / "plots" / f"{args.figure}-{'-'.join(r.name for r in runs)}.png"
     if args.figure == "timeline":
-        timeline(runs, args.endpoint, out, args.rate_max)
+        timeline(runs, args.endpoint, out, args.rate_max, args.shared_time)
     else:
         summary(runs, out, limit_check=not args.no_limit_check, limit_window_s=args.limit_window)
 
